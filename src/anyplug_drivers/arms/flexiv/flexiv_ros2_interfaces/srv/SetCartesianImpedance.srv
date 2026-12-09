@@ -1,0 +1,7 @@
+# 动态配置笛卡尔阻抗参数
+float64[6] stiffness
+float64[6] max_contact_wrench
+---
+bool success
+string message
+

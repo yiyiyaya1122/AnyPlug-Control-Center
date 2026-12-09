@@ -1,0 +1,16 @@
+# 可选：关节最大速度 [rad/s]，未设置则使用参数 tracking_max_joint_vel
+float64 max_joint_vel
+# 可选：关节最大加速度 [rad/s^2]，未设置则使用参数 tracking_max_joint_acc
+float64 max_joint_acc
+# true（默认）：使用节点参数 joint_impedance_default_Kq / joint_impedance_default_Zq
+# false：使用下方 joint_stiffness / joint_damping_ratio（可含 0 表示该轴自由漂浮）
+bool use_default_joint_impedance true
+# 关节运动刚度 K_q [Nm/rad]，与 SetJointImpedance 一致，长度须为 7
+float64[7] joint_stiffness
+# 关节阻尼比 Z_q，范围约 [0.3, 0.8]；可全 0 表示由 RDK 使用默认 0.7
+float64[7] joint_damping_ratio
+# 可选：各关节最大接触力矩 [Nm]；全 <=0 则不调用 SetMaxContactTorque
+float64[7] max_contact_torque
+---
+bool success
+string message

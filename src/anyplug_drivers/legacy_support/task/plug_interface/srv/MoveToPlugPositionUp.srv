@@ -1,0 +1,5 @@
+# goal_index: -1 依次执行 YAML 中全部 goals；0..N-1 仅执行对应下标的一条
+int32 goal_index
+---
+bool success
+string message

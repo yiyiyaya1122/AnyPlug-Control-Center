@@ -1,0 +1,6 @@
+# 启用自由拖拽模式（零重力模式）
+# 内部执行 PLAN-FloatingSoft
+---
+bool success
+string message
+

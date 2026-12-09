@@ -1,0 +1,6 @@
+# RealSense SDK serials; preserve the roles in the on-machine AnyPlug YAML.
+d405:
+  cam_0: "230422270743"
+  cam_1: "352122271888"
+  cam_3: "230322270119"
+  cam_4: "352122271037"

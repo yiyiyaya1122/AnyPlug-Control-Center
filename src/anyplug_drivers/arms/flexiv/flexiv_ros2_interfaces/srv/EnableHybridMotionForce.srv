@@ -1,0 +1,15 @@
+# 笛卡尔力位混合（与 intermediate6 RT 段一致：不配置刚度，使用控制器默认阻抗）
+# 力控轴 [Fx, Fy, Fz, Mx, My, Mz]；true=力控，false=运动/阻抗跟踪（默认刚度）
+bool[6] force_control_axes
+# 启用力控的线轴 (X,Y,Z) 速度保护 m/s；全<=0 时驱动内默认 1.0
+float64[3] force_axis_max_linear_vel
+bool passive_force_control
+# 进入模式初值 TCP 受力约定 [Fx,Fy,Fz,Mx,My,Mz]
+float64[6] initial_target_wrench
+float64 max_linear_vel
+float64 max_angular_vel
+float64 max_linear_acc
+float64 max_angular_acc
+---
+bool success
+string message

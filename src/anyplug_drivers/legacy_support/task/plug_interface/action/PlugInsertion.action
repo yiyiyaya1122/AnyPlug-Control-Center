@@ -1,0 +1,9 @@
+# Goal
+int32 index  # 1,2,3,4
+---
+# Result
+bool success
+string message
+---
+# Feedback
+string status

@@ -1,0 +1,96 @@
+from PyQt5.QtCore import QByteArray, Qt
+from PyQt5.QtGui import QIcon, QPainter, QPixmap
+from PyQt5.QtSvg import QSvgRenderer
+
+ICONS = {
+    "logo": '<path d="M3 19 10.4 4.7a1.8 1.8 0 0 1 3.2 0L21 19h-4l-2.3-4.4H9.2L7 19z"/><path d="M10.2 12.5h3.6L12 9z"/>',
+    "Overview": '<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-6h6v6"/>',
+    "Robot": '<path d="M4 20h15M7 20v-3l3-6m1-3 5-4 4 4-2 3"/><circle cx="10" cy="10" r="2.5"/><path d="m19 10 2 2-1 2"/>',
+    "End effector": '<path d="M9 3h6v6H9zM8 9v5l-4 3v4m12-12v5l4 3v4M8 16h8"/>',
+    "Cameras": '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M8 6l1-2h6l1 2"/><circle cx="12" cy="12.5" r="3.1"/>',
+    "Force / Torque": '<path d="M3 13h4l3-7 4 12 3-5h4"/>',
+    "Conveyor": '<rect x="2.5" y="8" width="19" height="8" rx="4"/><path d="M7 16v4m10-4v4M7.5 12h.1m4.4 0h.1m4.4 0h.1"/>',
+    "Tasks": '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2h6v2M9 10h6m-6 4h6m-6 4h4"/>',
+    "Calibration": '<circle cx="12" cy="12" r="7"/><path d="M12 2v5m0 10v5M2 12h5m10 0h5"/><circle cx="12" cy="12" r="2"/>',
+    "Diagnostics": '<path d="M3 5h18v13H3zM8 22h8m-4-4v4M6 12h3l2-4 2 7 2-3h3"/>',
+    "Settings": '<path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/>',
+    "collapse": '<path d="M4 4h16v16H4zm5 0v16m7-11-3 3 3 3"/>',
+    "expand": '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>',
+    "play": '<path d="m8 5 11 7-11 7z"/>',
+    "pause": '<path d="M9 5v14m6-14v14"/>',
+    "stop": '<rect x="6" y="6" width="12" height="12" rx="1"/>',
+}
+
+
+def icon(name, color="#a6b9cb", size=18):
+    body = ICONS[name]
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+           f'stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{body}</svg>')
+    renderer = QSvgRenderer(QByteArray(svg.encode()))
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    return QIcon(pixmap)
+
+
+QSS = """
+QMainWindow, QWidget#app { background: #0d1117; }
+QWidget { color: #e6edf3; font-family: "DejaVu Sans"; font-size: 13px; }
+QFrame#top, QFrame#nav, QFrame#footer { background: #111820; }
+QFrame#top { border-bottom: 1px solid #293948; }
+QFrame#nav { border-right: 1px solid #293948; }
+QFrame#footer { border-top: 1px solid #293948; }
+QFrame#panel { background: #161e28; border: 1px solid #2b3947; border-radius: 7px; }
+QLabel#brand { font-size: 20px; font-weight: 700; }
+QLabel#caption { font-size: 11px; font-weight: 600; color: #8da3b7; }
+QLabel#heading { font-size: 26px; font-weight: 700; }
+QLabel#section { font-size: 14px; font-weight: 700; }
+QLabel#metric { font: 20px "DejaVu Sans Mono"; color: #61dfef; }
+QLabel#muted { color: #9aabbb; }
+QLabel#mono { font-family: "DejaVu Sans Mono"; }
+QLabel#chip { padding: 4px 8px; border-radius: 4px; background: #253444; color: #d7e5ef; font-size: 11px; font-weight: 700; }
+QLabel#chip[tone="cyan"] { background: #143843; color: #6de8f6; }
+QLabel#chip[tone="good"] { background: #16392f; color: #7de8b0; }
+QLabel#chip[tone="warn"] { background: #48351c; color: #ffcd7b; }
+QLabel#chip[tone="bad"] { background: #4a242c; color: #ff9a9f; }
+QPushButton, QToolButton, QComboBox, QLineEdit, QDoubleSpinBox {
+    background: #1c2632; border: 1px solid #324354; border-radius: 5px; padding: 5px 9px;
+    min-height: 20px;
+}
+QPushButton:hover, QToolButton:hover, QComboBox:hover { background: #27394b; border-color: #4a7b92; }
+QPushButton:pressed, QToolButton:pressed { background: #174751; }
+QPushButton:disabled, QToolButton:disabled, QComboBox:disabled { color: #8190a0; border-color: #253442; background: #19212a; }
+QPushButton#primary { color: #b7f7ff; background: #154654; border-color: #297c8f; font-weight: 700; }
+QPushButton#primary:disabled { color: #8398a4; background: #20313b; border-color: #2b4050; }
+QPushButton#stop { color: #ffe2e3; background: #812c36; border-color: #b34250; font-weight: 700; }
+QPushButton#stop:disabled { background: #35262f; color: #a58994; border-color: #493643; }
+QPushButton#navItem { border: none; text-align: left; padding: 9px 10px; background: transparent; color: #acbece; }
+QPushButton#navItem:hover { background: #213146; }
+QPushButton#navItem:checked { background: #193744; color: #8cedf8; font-weight: 700; }
+QScrollArea { border: none; background: transparent; }
+QWidget#deviceList, QWidget#scrollViewport { background: #161e28; }
+QPushButton#deviceCard { text-align: left; padding-left: 7px; }
+QPushButton#deviceCard:hover { border-color: #54b7cf; }
+QScrollBar:vertical { width: 9px; background: #131b23; margin: 0; }
+QScrollBar:horizontal { height: 9px; background: #131b23; margin: 0; }
+QScrollBar::handle { background: #35495a; border-radius: 3px; min-height: 18px; min-width: 18px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QComboBox::drop-down { subcontrol-origin: border; subcontrol-position: center right; width: 23px; border: none; }
+QComboBox::down-arrow { width: 8px; height: 8px; image: none; border: none; border-bottom: 1px solid #a1b5c5; border-right: 1px solid #a1b5c5; }
+QAbstractItemView { background: #161e28; color: #e6edf3; selection-background-color: #25485b; }
+QTableWidget { background: #121b24; alternate-background-color: #16212b; gridline-color: #253645; border: 1px solid #2b3947; }
+QHeaderView::section { color: #a9bdcf; background: #1d2b37; border: 0; padding: 5px; font-size: 11px; font-weight: 700; }
+QTabWidget::pane { border: 1px solid #30404e; border-radius: 4px; }
+QTabBar::tab { background: #192430; color: #aab9c7; padding: 8px 13px; border-bottom: 2px solid #24313d; }
+QTabBar::tab:selected { color: #83e9f4; border-color: #52d5e6; background: #203341; }
+QSplitter::handle { background: #0d1117; }
+QProgressBar { background: #263644; border: 0; border-radius: 3px; text-align: center; min-height: 13px; color: #e6edf3; }
+QProgressBar::chunk { background: #2387a0; border-radius: 3px; }
+QMenu { background: #1c2632; border: 1px solid #35495a; padding: 4px; }
+QMenu::item { padding: 5px 15px; }
+QMenu::item:selected { background: #2a4f64; }
+QToolTip { color: #e6edf3; background: #263644; border: 1px solid #3c5264; padding: 4px; }
+"""

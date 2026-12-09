@@ -1,0 +1,11 @@
+int16 machine_category # 1 代表洗衣机 2 代表烘干机
+int16 grasp_count # 抓取次数， 从1开始
+bool has_min_depth false
+float64 min_depth
+bool has_max_depth false
+float64 max_depth
+---
+bool success
+string message
+geometry_msgs/Pose grasp_end_pose
+geometry_msgs/Pose grasp_start_pose

@@ -1,0 +1,46 @@
+# ============================================================
+# MovePtpWithForce — 移动到目标 pose
+# 成功条件（满足任意一条）：
+#   1. reachedTarget == 1（到达目标位姿）
+#   2. TCP 六维力任一分量绝对值 >= 对应阈值（力接触触发）
+# ============================================================
+
+# ----- 必填：目标 TCP 位姿（世界坐标系，位置 m，姿态四元数） -----
+geometry_msgs/Pose target_pose
+
+# ----- 可选：中间路径点（世界坐标系）-----
+geometry_msgs/Pose[] waypoints
+
+# ----- 可选：运动参数（<=0 或空字符串使用默认值）-----
+
+# 关节速度等级 [1,100]，默认 20
+int32 jnt_vel_scale
+
+# 过渡区半径，默认 Z50
+string zone_radius
+
+# 目标点容差等级 [0,10]，默认 1；0 表示不检查
+int32 target_toler_level
+
+# 是否启用固定关节参考位置，默认 false
+bool enable_fix_ref_jnt_pos
+
+# 关节参考位置（度，7轴），长度不足时忽略；全为 0 时使用默认值 [0,-40,0,90,0,40,0]
+float64[7] ref_jnt_pos_deg
+
+# 关节加速度倍率 [1.0,4.0]，默认 1.0
+float64 jnt_acc_multiplier
+
+# ----- 力终止条件（可选）-----
+# TCP 坐标系六维力阈值 [fx, fy, fz, mx, my, mz]，单位 N/Nm
+# 某轴绝对值 >= 阈值则触发成功；0 表示该轴不参与判断
+float64[6] force_stop_threshold
+
+# 等待超时（ms），默认 12000
+int32 timeout_ms
+
+---
+bool success
+string message
+# 终止原因：reached_target / force_triggered / timeout / error
+string stop_reason

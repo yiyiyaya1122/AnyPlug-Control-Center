@@ -1,0 +1,154 @@
+"""Small configuration UI shared by the Robot, Tool and Camera pages."""
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit,
+    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from .widgets import label, row, set_chip
+
+
+TONES = {
+    "Ready": "good", "Starting": "warn", "Stopping": "warn", "Restarting": "warn",
+    "Failed": "bad", "Fault": "warn", "External": "cyan",
+}
+
+
+class ConfigurationDialog(QDialog):
+    def __init__(self, models, device, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Configure {device['label']}")
+        self.models = models
+        self.saved = device.get("saved") or {}
+        self.model = QComboBox()
+        for key, schema in models.items():
+            if schema.get("kind") == device["kind"]:
+                self.model.addItem(schema["label"], key)
+        layout = QVBoxLayout(self)
+        layout.addLayout(row(label("Manufacturer / Model"), self.model))
+        self.form = QFormLayout()
+        layout.addLayout(self.form)
+        controls = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        controls.accepted.connect(self.accept)
+        controls.rejected.connect(self.reject)
+        layout.addWidget(controls)
+        self.fields = {}
+        index = self.model.findData(self.saved.get("model"))
+        if index >= 0:
+            self.model.setCurrentIndex(index)
+        self.model.currentIndexChanged.connect(self.rebuild)
+        self.rebuild()
+
+    def rebuild(self):
+        while self.form.rowCount():
+            self.form.removeRow(0)
+        self.fields.clear()
+        key = self.model.currentData()
+        if key is None:
+            return
+        saved = self.saved.get("configuration", {}) if key == self.saved.get("model") else {}
+        for name, spec in self.models[key]["fields"].items():
+            value = saved.get(name, spec["default"])
+            if spec["type"] == "bool":
+                widget = QCheckBox()
+                widget.setChecked(value)
+                read = widget.isChecked
+            elif spec["type"] == "integer":
+                widget = QSpinBox()
+                widget.setRange(spec["minimum"], spec["maximum"])
+                widget.setValue(value)
+                read = widget.value
+            else:
+                widget = QLineEdit(value)
+                widget.setMaxLength(160)
+                read = widget.text
+            self.fields[name] = read
+            self.form.addRow(spec["label"], widget)
+
+    def configuration(self):
+        saved = self.saved.get("configuration", {}) if self.saved.get("model") == self.model.currentData() else {}
+        return {**saved, **{key: read() for key, read in self.fields.items()}}
+
+
+class ManagedDevicePanel(QWidget):
+    def __init__(self, backend, selector):
+        super().__init__()
+        self.backend, self.selected = backend, selector.currentData
+        self.state = label("Manager unavailable", "chip")
+        self.detail = label("", "muted", wrap=True)
+        self.buttons = {name: QPushButton(text) for name, text in (
+            ("save", "Configure"), ("start", "Start driver"), ("stop", "Stop driver"),
+            ("restart", "Restart"), ("log", "Driver log"))}
+        for name, button in self.buttons.items():
+            button.clicked.connect(lambda _, operation=name: self.invoke(operation))
+        self.buttons["start"].setObjectName("primary")
+        self.buttons["stop"].setObjectName("stop")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        layout.addLayout(row(self.state, *self.buttons.values(), None))
+        layout.addWidget(self.detail)
+        selector.currentIndexChanged.connect(self.refresh)
+        backend.changed.connect(self.refresh)
+        backend.manager_reply.connect(self.reply)
+        self.refresh()
+
+    def device(self):
+        return self.backend.managed_device(self.selected())
+
+    def refresh(self):
+        if not self.isVisible():
+            return
+        backend, device = self.backend, self.device()
+        found = bool(device and backend.manager_connected())
+        state = device["state"] if found else "Manager unavailable"
+        set_chip(self.state, state, TONES.get(state, ""))
+        running = bool(found and device["managed"])
+        transitional = state in ("Starting", "Stopping", "Restarting")
+        for key, allowed in (
+            ("save", found), ("start", found and not running and not transitional and state != "External"
+             and bool(device["saved"])), ("stop", running and state != "Stopping"),
+            ("restart", running and not transitional), ("log", found),
+        ):
+            self.buttons[key].setEnabled(allowed and not backend.manager_busy)
+        if found:
+            detail = device["detail"] or ""
+            if device["active"] and device["active"] != device["saved"]:
+                detail += " · Saved settings will take effect after restart."
+            if device["age_ms"] is not None:
+                detail += f" · Feedback age {device['age_ms']} ms"
+            self.detail.setText(detail)
+        else:
+            self.detail.setText("Start the background Device Manager to configure drivers here.")
+
+    def invoke(self, operation):
+        device = self.device()
+        if not device:
+            return
+        backend = self.backend
+        if operation == "save":
+            dialog = ConfigurationDialog(backend.manager_snapshot["models"], device, self)
+            if dialog.exec_() == QDialog.Accepted:
+                backend.request_manager(device["id"], operation, dialog.model.currentData(), dialog.configuration())
+        elif operation in ("start", "restart") and device["kind"] in ("arm", "tool"):
+            if QMessageBox.question(
+                self, "Start actuator driver",
+                "The driver can initialize or enable the connected device. Confirm site authorization.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes:
+                backend.request_manager(device["id"], operation)
+        else:
+            backend.request_manager(device["id"], operation)
+
+    def reply(self, role, operation, accepted, message):
+        if role != self.selected() or not self.isVisible():
+            return
+        if operation == "log":
+            viewer = QMessageBox(self)
+            viewer.setWindowTitle("Driver log")
+            viewer.setTextFormat(Qt.PlainText)
+            viewer.setText("Recent driver output" if accepted else "Could not read log")
+            viewer.setDetailedText(message)
+            viewer.exec_()
+        elif not accepted:
+            QMessageBox.warning(self, "Device operation failed", message)

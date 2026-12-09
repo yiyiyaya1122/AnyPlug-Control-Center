@@ -1,0 +1,7 @@
+# 0 表示使用节点参数 timeout_ms
+int32 timeout_ms
+---
+bool success
+string barcode
+int32 code_count
+string message

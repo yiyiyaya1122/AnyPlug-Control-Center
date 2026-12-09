@@ -1,0 +1,41 @@
+# ============================================================
+# MoveLWithForce 直线运动控制服务
+# 控制机器人沿直线移动 TCP 至目标位姿。
+# 成功条件（满足任意一条）：
+#   1. reachedTarget == 1（到达目标位姿）
+#   2. TCP 六维力任一分量绝对值 >= 对应阈值（力接触触发）
+# ============================================================
+
+# ----- 必填：目标 TCP 位姿（世界坐标系，位置 m，姿态四元数 qx,qy,qz,qw） -----
+geometry_msgs/Pose target_pose
+
+# ----- 可选：中间路点（世界坐标系） -----
+geometry_msgs/Pose[] waypoints
+
+# ----- 可选：运动参数（<=0 或空字符串表示使用 primitive 默认值） -----
+# TCP 线速度 m/s（默认 0.25）
+float64 linear_vel
+# TCP 线加速度 m/s^2（默认 1.5）
+float64 linear_acc
+# TCP 角速度 deg/s（默认 150.0）
+float64 angular_vel_deg
+# TCP 线加加速度 m/s^3（默认 50.0）
+float64 jerk
+# 过渡区半径 （ZFine/Z1/Z5/.../Z200，空则用 Z50）
+string zone_radius
+# 目标容差等级 [0,10]，0=不检查，默认 3
+int32 target_toler_level
+# 关节加速度倍率 [0.1,4.0]，默认 1.0
+float64 jnt_acc_multiplier
+
+# ----- 力终止条件（可选） -----
+# TCP 坐标系六维力阈值 [fx, fy, fz, mx, my, mz]，单位 N/Nm
+# 某轴绝对值 >= 阈值则触发成功；0 表示该轴不参与判断
+float64[6] force_stop_threshold
+
+# 等待超时（ms），默认 12000
+int32 timeout_ms
+---
+bool success
+string message
+string stop_reason

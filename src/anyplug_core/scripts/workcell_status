@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+from pathlib import Path
+import sys
+
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+import yaml
+
+from anyplug_interfaces.msg import DeviceStatus, WorkcellStatus
+
+
+def require_string(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
+def load_profile(path):
+    profile = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(profile, dict) or profile.get("mode") != "mock":
+        raise ValueError("the profile must use mode: mock")
+    workcell_id = require_string(profile.get("id"), "id")
+    devices = profile.get("devices")
+    if not isinstance(devices, dict) or not devices:
+        raise ValueError("devices must be a non-empty mapping keyed by role")
+
+    statuses = []
+    for role, config in devices.items():
+        require_string(role, "device role")
+        if not isinstance(config, dict) or config.get("driver") != "mock":
+            raise ValueError(f"{role} must use driver: mock")
+        kind = require_string(config.get("kind"), f"{role}.kind")
+        model = require_string(config.get("model"), f"{role}.model")
+        joint_names = config.get("joint_names", [])
+        if not isinstance(joint_names, list):
+            raise ValueError(f"{role}.joint_names must be a list")
+        for name in joint_names:
+            require_string(name, f"{role}.joint_names entry")
+        if kind == "arm" and (not joint_names or len(set(joint_names)) != len(joint_names)):
+            raise ValueError(f"{role} requires a non-empty list of unique joint names")
+        statuses.append(DeviceStatus(
+            role=role, kind=kind, driver="mock", model=model, joint_names=joint_names
+        ))
+    return WorkcellStatus(workcell_id=workcell_id, mode="mock", devices=statuses)
+
+
+class WorkcellStatusNode(Node):
+    def __init__(self):
+        super().__init__("workcell_status")
+        profile = Path(self.declare_parameter("profile", "").value)
+        try:
+            self.status = load_profile(profile)
+        except (OSError, ValueError, yaml.YAMLError):
+            self.destroy_node()
+            raise
+
+        qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.publisher = self.create_publisher(WorkcellStatus, "~/status", qos)
+        self.create_timer(1.0, self.publish_status)
+        self.publish_status()
+        self.get_logger().info(f"Loaded Mock workcell {self.status.workcell_id}")
+
+    def publish_status(self):
+        self.status.header.stamp = self.get_clock().now().to_msg()
+        self.publisher.publish(self.status)
+
+
+def main():
+    rclpy.init()
+    node = None
+    try:
+        node = WorkcellStatusNode()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        print(f"Invalid workcell profile: {error}", file=sys.stderr)
+        return 2
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

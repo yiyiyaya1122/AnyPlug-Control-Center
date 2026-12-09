@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>anyplug_core</name>
+  <version>0.1.0</version>
+  <description>Mock workcell status publisher.</description>
+  <maintainer email="maintainers@example.invalid">AnyPlug</maintainer>
+  <license>LicenseRef-Unspecified</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <exec_depend>anyplug_interfaces</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>rclpy</exec_depend>
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

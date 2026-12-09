@@ -1,0 +1,10 @@
+# 插头补偿后到位：可选沿当前工具 Z 抬高作为路点，再 MoveL 到目标。
+# linear_vel<=0 时服务端用 0.2 m/s；via_tool_z<=0 表示不抬高；zone_radius 空则 Z50。
+
+geometry_msgs/Pose target_pose
+float64 linear_vel
+float64 via_tool_z
+string zone_radius
+---
+bool success
+string message

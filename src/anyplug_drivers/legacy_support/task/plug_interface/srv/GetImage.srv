@@ -1,0 +1,6 @@
+string id   #cam_x x：0 1 2 3 4
+bool rgb    false
+bool depth  false
+---
+sensor_msgs/CompressedImage image_color
+sensor_msgs/CompressedImage image_depth

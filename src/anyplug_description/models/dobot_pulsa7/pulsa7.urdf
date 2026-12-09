@@ -1,0 +1,122 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="dobot_pulsa7_cad">
+  <!--STEP assembly pose defines q=0. Axis signs and flange clocking are simulation conventions. Effort=0 is an unspecified placeholder.-->
+  <link name="base_link">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/base_link.stl" />
+      </geometry>
+      <material name="finish_0">
+        <color rgba="0.48 0.53 0.58 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="link_1">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_1.stl" />
+      </geometry>
+      <material name="finish_1">
+        <color rgba="0.82 0.84 0.87 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J1" type="revolute">
+    <parent link="base_link" />
+    <child link="link_1" />
+    <origin xyz="0 0 0.225" />
+    <axis xyz="0 0 1" />
+    <limit lower="-3.141592653589793" upper="3.141592653589793" velocity="6.806784082777885" effort="0" />
+  </joint>
+  <link name="link_2">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_2.stl" />
+      </geometry>
+      <material name="finish_2">
+        <color rgba="0.82 0.84 0.87 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J2" type="revolute">
+    <parent link="link_1" />
+    <child link="link_2" />
+    <origin xyz="0 0 0.1" />
+    <axis xyz="0 1 0" />
+    <limit lower="-2.8797932657906435" upper="2.8797932657906435" velocity="5.759586531581287" effort="0" />
+  </joint>
+  <link name="link_3">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_3.stl" />
+      </geometry>
+      <material name="finish_3">
+        <color rgba="0.82 0.84 0.87 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J3" type="revolute">
+    <parent link="link_2" />
+    <child link="link_3" />
+    <origin xyz="0 0 0.48" />
+    <axis xyz="0 1 0" />
+    <limit lower="-2.792526803190927" upper="2.792526803190927" velocity="6.021385919380437" effort="0" />
+  </joint>
+  <link name="link_4">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_4.stl" />
+      </geometry>
+      <material name="finish_4">
+        <color rgba="0.82 0.84 0.87 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J4" type="revolute">
+    <parent link="link_3" />
+    <child link="link_4" />
+    <origin xyz="0 0 0.1385" />
+    <axis xyz="0 0 1" />
+    <limit lower="-3.490658503988659" upper="3.490658503988659" velocity="9.337511498169663" effort="0" />
+  </joint>
+  <link name="link_5">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_5.stl" />
+      </geometry>
+      <material name="finish_5">
+        <color rgba="0.82 0.84 0.87 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J5" type="revolute">
+    <parent link="link_4" />
+    <child link="link_5" />
+    <origin xyz="0 0 0.2915" />
+    <axis xyz="0 1 0" />
+    <limit lower="-6.283185307179586" upper="6.283185307179586" velocity="8.639379797371932" effort="0" />
+  </joint>
+  <link name="link_6">
+    <visual>
+      <geometry>
+        <mesh filename="package://anyplug_description/models/dobot_pulsa7/meshes/link_6.stl" />
+      </geometry>
+      <material name="finish_6">
+        <color rgba="0.48 0.53 0.58 1" />
+      </material>
+    </visual>
+  </link>
+  <joint name="J6" type="revolute">
+    <parent link="link_5" />
+    <child link="link_6" />
+    <origin xyz="0 0.125 0.0721" />
+    <axis xyz="0 0 1" />
+    <limit lower="-6.283185307179586" upper="6.283185307179586" velocity="13.788101090755204" effort="0" />
+  </joint>
+  <link name="flange" />
+  <joint name="flange_fixed" type="fixed">
+    <parent link="link_6" />
+    <child link="flange" />
+    <origin xyz="0 0 0.0579" />
+  </joint>
+</robot>

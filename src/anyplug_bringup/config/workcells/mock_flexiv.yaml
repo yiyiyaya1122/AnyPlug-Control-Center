@@ -1,0 +1,16 @@
+id: mock_flexiv
+mode: mock
+devices:
+  arm_main:
+    kind: arm
+    driver: mock
+    model: flexiv_rizon4
+    joint_names: [joint1, joint2, joint3, joint4, joint5, joint6, joint7]
+  tool_main:
+    kind: tool
+    driver: mock
+    model: rgi
+  camera_wrist:
+    kind: camera
+    driver: mock
+    model: realsense_d405

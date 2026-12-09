@@ -1,0 +1,7 @@
+# 检查被观察的服务状态。
+# observed_service_ids 为空时检查监控节点配置中的全部服务。
+int16[] observed_service_ids
+---
+bool success
+bool is_ok
+string message

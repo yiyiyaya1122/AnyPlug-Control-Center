@@ -1,0 +1,5 @@
+string task_state
+int32 socket_index
+---
+bool success
+string message

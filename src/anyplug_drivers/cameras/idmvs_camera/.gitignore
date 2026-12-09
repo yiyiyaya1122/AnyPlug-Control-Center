@@ -1,0 +1,10 @@
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/package.xml
+!/Docs
+!/src/
+!/srv/
+!/launch/
+!/thirdParty/
+!/thirdParty/**

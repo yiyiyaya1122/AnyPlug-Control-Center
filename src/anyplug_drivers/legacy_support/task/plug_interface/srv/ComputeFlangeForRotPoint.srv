@@ -1,0 +1,9 @@
+# 目标点位姿（仅使用 position，orientation 忽略）
+geometry_msgs/Pose goal_pose
+# 是否同时发布 TF 仿真坐标系（用 RViz 可视化）
+bool visualize
+---
+bool success
+string message
+# 计算得到的法兰目标位姿
+geometry_msgs/Pose flange_pose

@@ -1,0 +1,181 @@
+import os
+import signal
+import sys
+from time import monotonic, sleep
+
+import pytest
+
+from anyplug_device_manager.supervisor import Supervisor
+
+
+def wait_exit(item):
+    deadline = monotonic() + 3
+    while item.process and item.process.poll() is None and monotonic() < deadline:
+        sleep(.025)
+
+
+@pytest.fixture
+def system(tmp_path):
+    clock = [100.]
+    manager = Supervisor(tmp_path / "config/devices.json", tmp_path / "logs",
+                         launcher=lambda role, config: (sys.executable, "-c", "import time; time.sleep(60)"),
+                         clock=lambda: clock[0])
+    try:
+        yield manager, clock
+    finally:
+        for item in manager.runtimes.values():
+            if item.process and item.process.poll() is None:
+                os.killpg(item.process.pid, signal.SIGKILL)
+                item.process.wait()
+
+
+def test_start_ready_fault_stop_and_restart(system):
+    manager, clock = system
+    camera = "cam_0"
+    manager.save(camera, "realsense_d405", {"serial": "_230422270743"})
+    manager.start(camera, False)
+    item = manager.runtimes[camera]
+    assert item.state == "Starting"
+    manager.monitor(camera, True, (clock[0], True, "RGB available"))
+    assert item.state == "Ready"
+    clock[0] += 3
+    manager.monitor(camera, True, (clock[0] - 3, True, "RGB available"))
+    assert item.state == "Fault"
+    manager.save(camera, "realsense_d405", {"serial": "352122271888"})
+    manager.stop(camera, restart=True)
+    assert item.state == "Stopping"
+    wait_exit(item)
+    manager.monitor(camera, True, None)
+    assert item.state == "Restarting"
+    manager.monitor(camera, False, None)
+    assert item.state == "Starting"
+    assert item.active["configuration"]["serial"] == "352122271888"
+    manager.stop(camera)
+    wait_exit(item)
+    manager.monitor(camera, False, None)
+    assert item.state == "Stopped"
+
+
+def test_duplicate_external_and_invalid_config(system):
+    manager, _ = system
+    for role in ("cam_0", "cam_1"):
+        manager.save(role, "realsense_d405", {"serial": "123"})
+    manager.monitor("cam_0", True, None)
+    assert manager.runtimes["cam_0"].state == "External"
+    with pytest.raises(ValueError, match="external"):
+        manager.start("cam_0", True)
+    manager.start("cam_1", False)
+    with pytest.raises(ValueError, match="already owns"):
+        manager.start("cam_0", False)
+    with pytest.raises(ValueError, match="incompatible"):
+        manager.save("arm_main", "realsense_d405", {"serial": "123"})
+    with pytest.raises(ValueError, match="numeric"):
+        manager.save("cam_0", "realsense_d405", {"serial": "camera_B"})
+
+
+def test_failed_start_and_save_durable(system):
+    manager, clock = system
+    manager.save("cam_0", "realsense_d405", {"serial": "123", "depth": False})
+    restored = Supervisor(manager.path, manager.logs)
+    assert restored.profiles == manager.profiles
+    manager.start("cam_0", False)
+    item = manager.runtimes["cam_0"]
+    clock[0] += 25
+    manager.monitor("cam_0", False, None)
+    assert item.state == "Stopping"
+    wait_exit(item)
+    manager.monitor("cam_0", False, None)
+    assert item.state == "Failed" and "timed out" in item.detail
+
+
+def test_actuator_stop_guard(system):
+    manager, _ = system
+    manager.save("arm_main", "flexiv_rizon4", {"serial": "Rizon4-123"})
+    manager.start("arm_main", False)
+    assert not manager.runtimes["arm_main"].active["configuration"]["auto_enable"]
+    with pytest.raises(ValueError, match="stationary"):
+        manager.stop("arm_main", allowed=False)
+
+
+def test_pulsa_command_uses_cr_driver_and_controller_address():
+    from anyplug_device_manager.registry import command, joint_hold, validate
+
+    profile = validate("arm_main", "dobot_pulsa7", {})
+    assert profile["configuration"]["address"] == "192.168.5.1"
+    argv = command("arm_main", profile)
+    assert argv[:4] == ("env", "IP_address=192.168.5.1", "DOBOT_TYPE=cr5", "ros2")
+    assert "dobot_bringup_v4" in argv and argv[-1] == "dobot_bringup_ros2.launch.py"
+    with pytest.raises(ValueError, match="IPv4"):
+        validate("arm_main", "dobot_pulsa7", {"address": "enp5s0"})
+    valid, still, previous = joint_hold((0.1,) * 6, (), 6, None)
+    assert valid and not still
+    valid, still, _ = joint_hold((0.1,) * 6, (), 6, previous)
+    assert still
+    valid, moving, _ = joint_hold((0.1,) * 7, (0.0,) * 6 + (0.2,), 7, None)
+    assert valid and not moving
+
+
+def test_realsense_command_uses_sdk_serial_and_no_empty_launch_arguments():
+    from anyplug_device_manager.registry import command, validate
+
+    profile = validate("cam_0", "realsense_d405", {"serial": "_230422270743", "depth": False})
+    argv = command("cam_0", profile)
+    assert "camera_name:=cam_0" in argv and "serial_no:=_230422270743" in argv
+    assert "enable_depth:=false" in argv
+    assert not any(arg.endswith(":=") for arg in argv)
+
+
+def test_unknown_camera_serial_is_shown_without_parsing_other_ros_lines(system):
+    manager, _ = system
+    log = manager.logs / "cam_0.log"
+    log.write_text("Device with serial number 000000000000 is NOT found. Will Try again.\n"
+                   "Node exited normally\n")
+    assert manager.failure_detail("cam_0", "Driver exited") == "Camera serial 000000000000 not found; see Driver log"
+
+
+def test_machine_yaml_import_merges_devices_and_keeps_launch_options(system):
+    from anyplug_device_manager.machine_profile import parse_machine_profile
+    from anyplug_device_manager.registry import command
+
+    source = """
+ros_domain_id: 33
+flexiv:
+  robot_sn: Rizon4-123
+  feedback_rate: 40.0
+rgi_gripper:
+  port: /dev/serial/by-id/usb-tool
+cameras:
+  - camera_name: cam_6
+    serial_no: _262622272008
+    enable_depth: 'false'
+    depth_module.color_profile: 640x480x30
+  - camera_name: cam_skip
+    enable: 'false'
+"""
+    manager, _ = system
+    profiles, domain, skipped = parse_machine_profile(source)
+    assert domain == 33 and skipped == ["cam_skip"]
+    assert set(profiles) == {"arm_main", "tool_main", "cam_6"}
+    assert not profiles["arm_main"]["configuration"]["auto_enable"]
+    assert "feedback_rate:=40.0" in command("arm_main", profiles["arm_main"])
+    camera = command("cam_6", profiles["cam_6"])
+    assert "depth_module.color_profile:=640x480x30" in camera and "enable_depth:=false" in camera
+    manager.store(profiles)
+    assert {"cam_6"} <= {d["id"] for d in manager.snapshot()["devices"]}
+    assert all(runtime.process is None for runtime in manager.runtimes.values())
+
+
+def test_machine_import_rejects_an_invalid_entry_before_saving(system):
+    from anyplug_device_manager.machine_profile import parse_machine_profile
+
+    manager, _ = system
+    manager.save("cam_0", "realsense_d405", {"serial": "123"})
+    with pytest.raises(ValueError):
+        manager.store(parse_machine_profile("""
+cameras:
+  - camera_name: cam_0
+    serial_no: _456
+  - camera_name: cam_invalid
+    serial_no: filename
+""")[0])
+    assert manager.profiles["cam_0"]["configuration"]["serial"] == "123"

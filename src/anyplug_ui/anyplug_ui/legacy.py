@@ -1,0 +1,663 @@
+"""Adapter to the installed AnyPlug ROS 2 stack. No vendor SDK is loaded."""
+from collections import deque
+from math import degrees, isfinite, pi, sqrt
+import json
+from threading import Event, Thread
+from time import monotonic
+
+from PyQt5.QtCore import QTimer, pyqtSignal
+
+from .backend import Backend, Device, Workcell, device
+
+SITE_CAMERAS = ("cam_0", "cam_1", "cam_3", "cam_4", "camera_berxel")
+IMAGE = "sensor_msgs/msg/Image"
+COMPRESSED = "sensor_msgs/msg/CompressedImage"
+STATUS_TOPIC = "/task_action_server/_action/status"
+RGI_CMD = "/rgi_gripper_rot_driver/end_tool_dahuan_cmd"
+TERMINAL_GOALS = {4, 5, 6}
+JOINTS = tuple(f"joint{i}" for i in range(1, 8))
+PULSA = "dobot_pulsa7"
+PULSA_JOINTS = tuple(f"J{i}" for i in range(1, 7))
+ARM = "arm_main"
+TOOL = "tool_main"
+
+ARM_SERVICE_ROOTS = ("/task_handle_node", "/arm_control_service")
+SERVICE_NAMES = {
+    "joint": ("ArmToJoint", "arm_to_joint", ARM_SERVICE_ROOTS),
+    "pose": ("ArmToPose", "arm_to_pose", ARM_SERVICE_ROOTS),
+    "delta": ("ArmMovel", "arm_movel", ARM_SERVICE_ROOTS),
+    "tool_delta": ("ArmMovel", "tool_movel", ARM_SERVICE_ROOTS),
+    "mode": ("ArmSwitchModel", "arm_switch_model", ARM_SERVICE_ROOTS),
+    "reset": ("Trigger", "arm_joint_reset", ("/task_handle_node", "/plug_motion_service")),
+    "zero": ("Trigger", "zero_force_torque_sensors", ("/arm",)),
+    "stop": ("StopRobot", "stop_robot", ("", "/arm")),
+    "rgi": ("ToolDahunnCtrl", "tool_dahunn_ctrl", ("/task_handle_node", "/tool_control_service")),
+    "tool_init": ("Trigger", "manual_init", ("/rgi_gripper_rot_driver",)),
+    "tool_clear": ("Trigger", "clear_alarm", ("/rgi_gripper_rot_driver",)),
+}
+DOBOT_MOTION = {
+    "delta": ("/dobot_bringup_ros2/srv/RelMovLUser", "dobot_msgs_v4/srv/RelMovLUser"),
+    "stop": ("/dobot_bringup_ros2/srv/Stop", "dobot_msgs_v4/srv/Stop"),
+}
+
+
+def discover_services(services, arm_model):
+    """Map one arm model onto the services that model actually exposes."""
+    available = {}
+    names = SERVICE_NAMES
+    if arm_model == PULSA:
+        for key, (path, type_) in DOBOT_MOTION.items():
+            if type_ in services.get(path, ()):
+                available[key] = (path, type_)
+        names = {key: value for key, value in SERVICE_NAMES.items() if key in ("rgi", "tool_init", "tool_clear")}
+    for key, (name, suffix, roots) in names.items():
+        package = "std_srvs" if name == "Trigger" else "flexiv_ros2_interfaces" if key == "stop" else "plug_interface"
+        type_ = f"{package}/srv/{name}"
+        endpoints = [f"{root}/{suffix}" for root in roots if type_ in services.get(f"{root}/{suffix}", ())]
+        if len(endpoints) == 1:
+            available[key] = (endpoints[0], type_)
+    return available
+
+
+def dobot_offsets(payload):
+    """Convert a meter/radian base step to CR RelMovLUser millimeters and degrees."""
+    values = tuple(payload)
+    if len(values) != 6 or not all(isfinite(number) for number in values):
+        raise ValueError("Expected 6 finite Pulsa7 offsets")
+    return tuple(values[index] * 1000 if index < 3 else degrees(values[index]) for index in range(6))
+
+
+def camera_topics(graph, roles=SITE_CAMERAS):
+    """Match the two installed camera drivers, preferring ordinary raw frames."""
+    result = {}
+    for role in roles:
+        roots = (f"/{role}", f"/{role}/{role}")
+        suffixes = (("RGB", ("color/image_rect_raw", "color/image_raw", "color/color_raw")),
+                    ("Depth", ("depth/image_rect_raw", "depth/depth_raw")))
+        streams = {}
+        for stream, names in suffixes:
+            candidates = [f"{root}/{name}" for root in roots for name in names]
+            raw = next((name for name in candidates if IMAGE in graph.get(name, ())), None)
+            compressed = next((name + "/compressed" for name in candidates
+                               if COMPRESSED in graph.get(name + "/compressed", ())), None)
+            if raw:
+                streams[stream] = (raw, IMAGE)
+            elif stream == "RGB" and compressed:
+                streams[stream] = (compressed, COMPRESSED)
+        result[role] = streams
+    return result
+
+
+def axis_target(axis, value):
+    """Use the verified C++ service sentinels, not the differing Python client constants."""
+    if axis == "line" and 0 <= value <= 1000:
+        return int(value), 10024
+    if axis == "rotation" and -90 <= value <= 270:
+        return -1, int(value)
+    if axis == "stop_rotation":
+        return -1, 1024
+    raise ValueError("RGI target out of range")
+
+
+def base_step(axis, sign, millimeters):
+    """One base-frame translation. +X is forward, +Y is left, +Z is up."""
+    index = {"x": 0, "y": 1, "z": 2}.get(axis)
+    distance = float(millimeters)
+    if index is None or sign not in (-1, 1) or not isfinite(distance) or not 1 <= distance <= 50:
+        raise ValueError("Base step must be ±X/Y/Z and 1–50 mm")
+    values = [0.0] * 6
+    values[index] = sign * distance / 1000
+    return ",".join(f"{value:.6f}" for value in values)
+
+
+def command_payload(key, entry):
+    if key in ("stop", "zero", "reset", "tool_init", "tool_clear"):
+        return ()
+    if key == "mode":
+        if entry not in ("pose", "pose_max", "joint", "free"):
+            raise ValueError("Unknown tracking mode")
+        return (entry,)
+    if key == "rgi":
+        return axis_target(*entry)
+    expected = {"joint": 7, "pose": 7, "delta": 6, "tool_delta": 6}[key]
+    values = tuple(float(part.strip()) for part in entry.split(","))
+    if len(values) != expected or not all(isfinite(number) for number in values):
+        raise ValueError(f"Expected {expected} finite values")
+    if key == "joint" and any(abs(value) > pi for value in values):
+        raise ValueError("Joint targets must be in radians, within ±π")
+    if key == "pose":
+        norm = sqrt(sum(value*value for value in values[3:]))
+        if abs(norm-1) > .01:
+            raise ValueError("Enter a normalized XYZW quaternion")
+    return values
+
+
+def allowed(key, controls, manual, task_status, readbacks):
+    """Client-side gating complements the original controller safety checks."""
+    if not controls:
+        return False
+    if key == "stop":
+        return True
+    if key == "rgi_stop":
+        tool = readbacks.get("tool")
+        return bool(tool and monotonic() - tool[0] < 1.5 and tool[1][2])
+    if not manual or task_status != "idle":
+        return False
+    now = monotonic()
+    def read(name):
+        item = readbacks.get(name)
+        return item[1] if item and now - item[0] < 1.5 else None
+
+    cabinet = read("cabinet")
+    if cabinet is None or cabinet[0]:
+        return False
+    if key in ("rgi", "tool_init", "tool_clear"):
+        tool = read("tool")
+        if tool is None:
+            return False
+        return key != "rgi" or (tool[2] and tool[3] == 0)
+    return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
+
+
+class LegacyBackend(Backend):
+    """One ROS worker, one selected camera subscription and bounded telemetry mailboxes."""
+    legacy = True
+    manager_reply = pyqtSignal(str, str, bool, str)
+
+    def __init__(self, controls=False, managed=False):
+        super().__init__()
+        self.controls = controls
+        self.managed = managed
+        self.mode = "MANAGED" if managed else "LEGACY · MANUAL" if controls else "LEGACY · PREVIEW"
+        self.manager_snapshot = {}
+        self.manager_time = None
+        self.manager_request = deque(maxlen=1)
+        self.manager_results = deque(maxlen=8)
+        self.manager_busy = False
+        self.manager_deadline = 0.
+        self.manager_sequence = 0
+        self.manager_active = None
+        self.owner = "View only"
+        self.manual = False
+        self.task_status = "unknown"
+        self.task_sample = None
+        self.endpoints = set()
+        self.pending = False
+        self.readbacks = {}
+        self.camera_sources = camera_topics({})
+        self.selected_stream = None
+        self.latest_frame = None
+        self.frame_mailbox = deque(maxlen=1)
+        self.command_mailbox = deque(maxlen=1)
+        self.stop_requested = Event()
+        self.rgi_stop_requested = Event()
+        self.results = deque(maxlen=16)
+        self.stop_worker = Event()
+        self.incoming = {}
+        self.tool_axes = {}
+        self.joint_rates = {}
+        self.versions = {}
+        self.profile = self.make_profile()
+        self.timer = QTimer(self, interval=90)
+        self.timer.timeout.connect(self.receive)
+        self.timer.start()
+        self.thread = Thread(target=self.spin, name="legacy-ros", daemon=True)
+        self.thread.start()
+
+    def make_profile(self):
+        models = {d["id"]: (d.get("active") or d.get("saved") or {}).get("model")
+                  for d in self.manager_snapshot.get("devices", [])}
+        camera_roles = tuple(d["id"] for d in self.manager_snapshot.get("devices", []) if d["kind"] == "camera") or SITE_CAMERAS
+        cameras = tuple(device(role, "camera", "100E" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else f"D405 · {role}",
+                               "Berxel" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else "RealSense",
+                               *("depth" if name == "Depth" else "rgb" for name in streams))
+                        for role in camera_roles for streams in (self.camera_sources.get(role, {}),))
+        arm_model = models.get(ARM) or "flexiv_rizon4"
+        arm = (Device(ARM, "arm", PULSA, "DOBOT", "ROS 2", PULSA_JOINTS) if arm_model == PULSA else
+               Device(ARM, "arm", "flexiv_rizon4", "Flexiv", "ROS 2", JOINTS))
+        return Workcell("all-in-one · managed" if self.managed else "all-in-one · legacy", (
+            arm,
+            Device(TOOL, "tool", "RGI", "DH Robotics", "ROS 2",
+                   capabilities=(("linear_axis", "Supported"), ("rotation_axis", "Supported"))),
+            *(Device(d.role, d.kind, d.model, d.vendor, "ROS 2", capabilities=d.capabilities) for d in cameras),
+        ))
+
+    def receive(self):
+        def new(name):
+            item = self.incoming.get(name)
+            if item is not None and self.versions.get(name) is not item:
+                self.versions[name] = item
+                return item
+            return None
+
+        manager = new("manager")
+        if manager:
+            self.manager_time, self.manager_snapshot = manager
+            profile = self.make_profile()
+            if profile != self.profile:
+                self.profile = profile
+                self.inventory_changed.emit()
+        while self.manager_results:
+            sequence, role, operation, ok, message = self.manager_results.popleft()
+            if self.manager_active is None or self.manager_active[0] != sequence:
+                continue
+            self.manager_active = None
+            self.manager_busy = False
+            self.log("INFO" if ok else "WARNING", role, operation, message)
+            self.manager_reply.emit(role, operation, ok, message)
+        if self.manager_busy and monotonic() > self.manager_deadline:
+            _, role, operation = self.manager_active
+            self.manager_active = None
+            self.manager_busy = False
+            message = "Device Manager did not respond. Check the current device state before retrying."
+            self.log("WARNING", role, operation, message)
+            self.manager_reply.emit(role, operation, False, message)
+
+        graph = new("graph")
+        if graph:
+            sources, endpoints, has_task = graph[1]
+            self.endpoints = endpoints
+            self.task_status = "unknown" if has_task and self.task_sample is None else (
+                self.task_sample if has_task else "idle"
+            )
+            if sources != self.camera_sources:
+                self.camera_sources = sources
+                self.profile = self.make_profile()
+                self.inventory_changed.emit()
+
+        task = new("task")
+        if task:
+            self.task_sample = self.task_status = task[1]
+        if self.task_status == "busy" and self.manual:
+            self.arm_manual(False)
+
+        for name in ("joint", "tcp", "cabinet", "tool", "mode"):
+            value = new(name)
+            if value:
+                self.readbacks[name] = value
+                self.last_rx = value[0]
+
+        error = new("error")
+        if error:
+            self.log("ERROR", "workcell", "ROS", error[1])
+        while self.results:
+            key, success, message = self.results.popleft()
+            if key not in ("stop", "rgi_stop"):
+                self.pending = False
+            self.log("INFO" if success else "WARNING", "workcell", key, message)
+
+        try:
+            self.latest_frame = self.frame_mailbox.pop()
+        except IndexError:
+            pass
+        self.health = {d.role: "Configured" for d in self.profile.devices}
+        now = monotonic()
+        for name, role in (("joint", ARM), ("tool", TOOL)):
+            sample = self.readbacks.get(name)
+            if sample and now - sample[0] < 1.5:
+                self.health[role] = "Online"
+                if name == "joint":
+                    self.joints[ARM], velocities, efforts = sample[1]
+                    self.joint_rates[ARM] = (velocities, efforts)
+                else:
+                    line, angle, ready, alarm = sample[1]
+                    self.tool_axes[TOOL] = (line, angle)
+                    self.health[role] = "Fault" if alarm else "Online" if ready else "Initializing"
+            else:
+                if name == "joint":
+                    self.joints.pop(ARM, None)
+                    self.joint_rates.pop(ARM, None)
+                else:
+                    self.tool_axes.pop(TOOL, None)
+                self.health[role] = "Stale" if sample else "Offline"
+        tcp = self.readbacks.get("tcp")
+        self.tcp = {ARM: tcp[1][:3]} if tcp and now - tcp[0] < 1.5 else {}
+        for role, sources in self.camera_sources.items():
+            current = self.latest_frame
+            fresh = current and self.selected_stream and current[0] == self.selected_stream and now - current[1] < 2.
+            self.health[role] = "Online" if fresh and self.selected_stream[0] == role else "Publishing" if sources else "Offline"
+        if self.managed:
+            states = {d["state"] for d in self.manager_snapshot.get("devices", [])}
+            if not self.manager_connected():
+                self.state = "Manager unavailable"
+            elif states & {"Fault", "Failed"}:
+                self.state = "Fault"
+            elif states & {"Starting", "Stopping", "Restarting"}:
+                self.state = "Transitioning"
+            elif "Ready" in states:
+                self.state = "Ready"
+            elif "External" in states:
+                self.state = "External"
+            else:
+                self.state = "Idle"
+        else:
+            self.state = "Receiving" if any(status in ("Online", "Publishing") for status in self.health.values()) else "Waiting for ROS"
+        self.changed.emit()
+
+    def camera(self, role, stream):
+        request = (role, stream) if role else None
+        self.selected_stream = request
+        frame = self.latest_frame
+        return frame[2] if frame and request == frame[0] and monotonic() - frame[1] < 2 else None
+
+    def manager_connected(self):
+        return bool(self.manager_time is not None and monotonic() - self.manager_time < 3.)
+
+    def managed_device(self, role):
+        return next((d for d in self.manager_snapshot.get("devices", []) if d["id"] == role), None)
+
+    def request_manager(self, role, op, model="", configuration=None):
+        if not self.manager_connected() or self.manager_busy:
+            self.log("WARNING", role, op, "Device Manager unavailable or still processing a request")
+            return False
+        self.manager_busy = True
+        self.manager_deadline = monotonic() + 8.
+        self.manager_sequence += 1
+        self.manager_active = (self.manager_sequence, role, op)
+        self.manager_request.append((self.manager_sequence, role, op, model,
+                                     configuration if configuration is not None else {}))
+        self.changed.emit()
+        return True
+
+    def arm_model(self):
+        finder = getattr(self, "managed_device", None)
+        device = finder(ARM) if finder else None
+        profile = (device or {}).get("active") or (device or {}).get("saved") or {}
+        return profile.get("model") or "flexiv_rizon4"
+
+    def _ros_arm_model(self):
+        item = self.incoming.get("manager")
+        if not item:
+            return self.arm_model()
+        device = next((entry for entry in item[1].get("devices", []) if entry["id"] == ARM), None)
+        profile = (device or {}).get("active") or (device or {}).get("saved") or {}
+        return profile.get("model") or "flexiv_rizon4"
+
+    def arm_control_reason(self):
+        pulsa = LegacyBackend.arm_model(self) == PULSA
+        cabinet = self.readbacks.get("cabinet")
+        if not cabinet or monotonic() - cabinet[0] >= 1.5:
+            return "No recent Pulsa7 status" if pulsa else "No recent Flexiv cabinet safety feedback"
+        if cabinet[1][0]:
+            return "Hardware E-stop active. Check the physical safety circuit."
+        if not cabinet[1][1]:
+            return ("Pulsa7 is not enabled. Enable it on the controller before stepping." if pulsa else
+                    "Flexiv is disabled. Follow the site enable procedure and check the driver's auto-enable setting.")
+        if not self.controls:
+            return "Read-only session. Open the managed launcher with controls:=true."
+        if self.task_status != "idle":
+            return "Automatic task active or idle state unknown."
+        if not self.manual:
+            return "Enable Manual control after confirming on-site authorization."
+        motion = {"delta"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
+        if not self.endpoints & motion:
+            if pulsa:
+                return "Pulsa7 RelMovLUser is unavailable. Check the Dobot driver log."
+            control = self.manager_snapshot.get("control", {})
+            message = control.get("message") if control.get("running") else None
+            return message or "Motion services unavailable. Check task_handle and Driver logs."
+        if self.pending:
+            return "Waiting for a legacy service reply."
+        return ("Commands go to Pulsa7 RelMovLUser in user frame 0." if pulsa else
+                "Commands go to the legacy ROS services. Review the event log for controller replies.")
+
+    def arm_manual(self, enabled):
+        self.manual = bool(enabled and self.controls and self.task_status == "idle")
+        self.owner = "Manual (legacy)" if self.manual else "View only"
+        self.changed.emit()
+
+    def ready(self, key):
+        role = TOOL if key in ("rgi", "tool_init", "tool_clear", "rgi_stop") else ARM
+        device = self.managed_device(role) if self.managed else None
+        managed_ok = not self.managed or key in ("stop", "rgi_stop") or (
+            self.manager_connected() and device is not None and device["state"] in ("Ready", "External")
+        )
+        return managed_ok and key in self.endpoints and (key in ("stop", "rgi_stop") or not self.pending) and allowed(
+            key, self.controls, self.manual, self.task_status, self.readbacks
+        )
+
+    def execute(self, key, entry=None):
+        if not self.ready(key):
+            self.log("WARNING", "workcell", key, "Legacy service, fresh feedback or manual control unavailable")
+            return False
+        if key == "rgi_stop":
+            self.rgi_stop_requested.set()
+            return True
+        try:
+            payload = command_payload(key, entry)
+        except (ValueError, KeyError) as error:
+            self.log("WARNING", "workcell", key, str(error))
+            return False
+        if key == "stop":
+            if self.command_mailbox:
+                self.command_mailbox.clear()
+                self.pending = False
+            self.stop_requested.set()
+            self.arm_manual(False)
+        else:
+            self.pending = True
+            self.command_mailbox.append((key, payload))
+        self.changed.emit()
+        return True
+
+    def spin(self):
+        try:
+            import rclpy
+            from action_msgs.msg import GoalStatusArray
+            from rclpy.context import Context
+            from rclpy.executors import SingleThreadedExecutor
+            from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+            from rclpy.signals import SignalHandlerOptions
+            from rosidl_runtime_py.utilities import get_message, get_service
+            from sensor_msgs.msg import CompressedImage, Image, JointState
+            from std_msgs.msg import Int32MultiArray, String
+
+            context = Context()
+            rclpy.init(context=context, signal_handler_options=SignalHandlerOptions.NO)
+            node = rclpy.create_node("anyplug_legacy_console", context=context)
+            executor = SingleThreadedExecutor(context=context)
+            executor.add_node(node)
+            def record(key, value):
+                if key == "result":
+                    self.results.append(value)
+                else:
+                    self.incoming[key] = (monotonic(), value)
+
+            def subscribe(key, type_, topic, convert):
+                try:
+                    message = get_message(type_)
+                except (ImportError, AttributeError):
+                    record("error", f"Missing {type_}; source the old AnyPlug install before the new overlay")
+                    return
+                def callback(msg):
+                    value = convert(msg)
+                    if value is not None:
+                        record(key, value)
+                node.create_subscription(message, topic, callback, qos_profile_sensor_data)
+
+            def flexiv_only(value):
+                return None if self._ros_arm_model() == PULSA else value
+
+            subscribe("joint", "flexiv_ros2_interfaces/msg/FlexivJointState", "/robot/feedback_arm_joint",
+                      lambda m: flexiv_only((tuple(m.position), tuple(m.velocity), tuple(m.effort))))
+            subscribe("tcp", "flexiv_ros2_interfaces/msg/FlexivTcpState", "/robot/feedback_arm_tcp",
+                      lambda m: flexiv_only((m.pose.position.x, m.pose.position.y, m.pose.position.z, m.pose.orientation.x,
+                                 m.pose.orientation.y, m.pose.orientation.z, m.pose.orientation.w)))
+            subscribe("cabinet", "flexiv_ros2_interfaces/msg/FlexivState", "/cabinet/io_stat",
+                      lambda m: flexiv_only((m.is_estop, m.is_enable)))
+            def pulsa_only(kind, value):
+                if self._ros_arm_model() == PULSA:
+                    record(kind, value)
+            node.create_subscription(JointState, "/joint_states_robot",
+                                     lambda m: pulsa_only("joint", (tuple(m.position), tuple(m.velocity), tuple(m.effort))),
+                                     qos_profile_sensor_data)
+            def watch_pulsa(type_, topic, accept):
+                try:
+                    message = get_message(type_)
+                except (ImportError, AttributeError):
+                    record("error", f"Missing {type_}; source install/dobot/local_setup.bash before the control center")
+                    return
+                node.create_subscription(message, topic, accept, qos_profile_sensor_data)
+            watch_pulsa("dobot_msgs_v4/msg/RobotStatus", "/dobot_msgs_v4/msg/RobotStatus",
+                        lambda m: pulsa_only("cabinet", (False, bool(m.is_enable))) if m.is_connected else None)
+            watch_pulsa("dobot_msgs_v4/msg/ToolVectorActual", "/dobot_msgs_v4/msg/ToolVectorActual",
+                        lambda m: pulsa_only("tcp", (m.x / 1000., m.y / 1000., m.z / 1000.)))
+            subscribe("mode", "std_msgs/msg/String", "/robot/status_mode", lambda m: m.data)
+            subscribe("tool", "rgi_gripper_interfaces/msg/State", "/rgi_gripper_rot_driver/end_tool_dahuan_state_all",
+                      lambda m: (m.pos, m.rot_deg, m.ready, m.alarm))
+            node.create_subscription(GoalStatusArray, STATUS_TOPIC,
+                                     lambda m: record("task", "busy" if any(
+                                         goal.status not in TERMINAL_GOALS for goal in m.status_list) else "idle"),
+                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            manager_client = None
+            if self.managed:
+                from anyplug_interfaces.srv import ManageDevice
+                manager_client = node.create_client(ManageDevice, "/anyplug/device_manager/manage")
+                def receive_manager(message):
+                    try:
+                        record("manager", json.loads(message.data))
+                    except ValueError as error:
+                        record("error", str(error))
+                node.create_subscription(String, "/anyplug/device_manager/status", receive_manager,
+                                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            clients = {}
+            rgi_stop_pub = node.create_publisher(Int32MultiArray, RGI_CMD, 1) if self.controls else None
+            graph_due, camera_sub, camera_key = 0., None, None
+            available = {}
+            sources = {}
+            while not self.stop_worker.is_set() and context.ok():
+                executor.spin_once(timeout_sec=.045)
+                now = monotonic()
+                if manager_client is not None:
+                    try:
+                        sequence, role, op, model, config = self.manager_request.popleft()
+                    except IndexError:
+                        pass
+                    else:
+                        if manager_client.service_is_ready():
+                            request = ManageDevice.Request(device_id=role, operation=op, model=model,
+                                                           configuration_json=config if op == "import" else json.dumps(config))
+                            def received(future, ticket=sequence, selected=role, operation=op):
+                                try:
+                                    response = future.result()
+                                    self.manager_results.append((ticket, selected, operation, response.accepted, response.message))
+                                except Exception as error:
+                                    self.manager_results.append((ticket, selected, operation, False, str(error)))
+                            manager_client.call_async(request).add_done_callback(received)
+                        else:
+                            self.manager_results.append((sequence, role, op, False, "Device Manager service is unavailable"))
+                if now >= graph_due:
+                    profile = self.incoming.get("manager")
+                    roles = tuple(d["id"] for d in profile[1].get("devices", []) if d["kind"] == "camera") if profile else SITE_CAMERAS
+                    sources = camera_topics(dict(node.get_topic_names_and_types()), roles)
+                    services = dict(node.get_service_names_and_types())
+                    available = discover_services(services, self._ros_arm_model()) if self.controls else {}
+                    keys = set(available)
+                    if rgi_stop_pub is not None and rgi_stop_pub.get_subscription_count() > 0:
+                        keys.add("rgi_stop")
+                    record("graph", (sources, keys, bool(node.count_publishers(STATUS_TOPIC))))
+                    graph_due = now + .7
+
+                selection = self.selected_stream
+                target = sources.get(selection[0], {}).get(selection[1]) if selection else None
+                if camera_key != (selection, target):
+                    if camera_sub is not None:
+                        node.destroy_subscription(camera_sub)
+                        camera_sub = None
+                    if target:
+                        topic, kind = target
+                        def frame(msg, source=selection):
+                            self.frame_mailbox.append((source, monotonic(), msg))
+                        camera_sub = node.create_subscription(
+                            Image if kind == IMAGE else CompressedImage, topic, frame,
+                            QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability),
+                        )
+                    camera_key = (selection, target)
+
+                if self.rgi_stop_requested.is_set():
+                    self.rgi_stop_requested.clear()
+                    if (rgi_stop_pub and rgi_stop_pub.get_subscription_count() > 0
+                            and allowed("rgi_stop", self.controls, self.manual, "unknown", self.incoming)):
+                        rgi_stop_pub.publish(Int32MultiArray(data=list(axis_target("stop_rotation", 0))))
+                        record("result", ("rgi_stop", True, "Stop sent to RGI driver; check rotation feedback"))
+                    else:
+                        record("result", ("rgi_stop", False, "RGI stop not sent: driver or fresh feedback unavailable"))
+                if self.stop_requested.is_set():
+                    self.stop_requested.clear()
+                    self.request(node, clients, get_service, available, record, "stop", ())
+                try:
+                    key, payload = self.command_mailbox.popleft()
+                except IndexError:
+                    continue
+                has_task = bool(node.count_publishers(STATUS_TOPIC))
+                task = self.incoming.get("task")
+                status = (task[1] if task else "unknown") if has_task else "idle"
+                item = self.incoming.get("manager")
+                role = TOOL if key in ("rgi", "tool_init", "tool_clear") else ARM
+                managed_ok = not self.managed or (
+                    item and monotonic() - item[0] < 3. and any(
+                        d["id"] == role and d["state"] in ("Ready", "External")
+                        for d in item[1].get("devices", []))
+                )
+                if managed_ok and allowed(key, self.controls, self.manual, status, self.incoming):
+                    self.request(node, clients, get_service, available, record, key, payload)
+                else:
+                    record("result", (key, False, "Readiness changed before dispatch"))
+            executor.shutdown()
+            node.destroy_node()
+            context.try_shutdown()
+        except Exception as error:
+            self.incoming["error"] = (monotonic(), str(error))
+
+    @staticmethod
+    def request(node, clients, get_service, available, record, key, payload):
+        if key not in available:
+            record("result", (key, False, "Legacy service unavailable"))
+            return
+        path, type_ = available[key]
+        try:
+            cls = get_service(type_)
+            if path not in clients:
+                clients[path] = node.create_client(cls, path)
+            client = clients[path]
+            if not client.service_is_ready():
+                record("result", (key, False, "Waiting for legacy service discovery; retry"))
+                return
+            req = cls.Request()
+            if key == "joint":
+                req.position = list(payload)
+            elif key == "pose":
+                (req.target_pose.position.x, req.target_pose.position.y, req.target_pose.position.z,
+                 req.target_pose.orientation.x, req.target_pose.orientation.y, req.target_pose.orientation.z,
+                 req.target_pose.orientation.w) = payload
+            elif key == "delta" and type_.endswith("RelMovLUser"):
+                req.a, req.b, req.c, req.d, req.e, req.f = dobot_offsets(payload)
+                req.param_value = ["user=0"]
+            elif key in ("delta", "tool_delta"):
+                req.xyz_rxryrz = list(payload)
+            elif key == "mode":
+                req.model = payload[0]
+            elif key == "rgi":
+                req.grip_position, req.rot_degree = payload
+                req.position_tolerance, req.rotation_tolerance = 10, 2
+            def done(future):
+                try:
+                    reply = future.result()
+                    if hasattr(reply, "res") and not hasattr(reply, "success"):
+                        accepted = reply.res == 0
+                        record("result", (key, accepted, "Pulsa7 command accepted" if accepted else
+                                          f"Pulsa7 command rejected, code {reply.res}"))
+                    else:
+                        record("result", (key, reply.success, reply.message or "Legacy service replied"))
+                except Exception as error:
+                    record("result", (key, False, str(error)))
+            client.call_async(req).add_done_callback(done)
+        except Exception as error:
+            record("result", (key, False, str(error)))
+
+    def close(self):
+        self.timer.stop()
+        self.manual = False
+        self.command_mailbox.clear()
+        self.stop_worker.set()
+        self.thread.join(timeout=1)

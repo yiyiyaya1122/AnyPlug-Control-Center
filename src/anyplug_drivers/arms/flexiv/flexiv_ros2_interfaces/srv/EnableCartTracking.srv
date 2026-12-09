@@ -1,0 +1,10 @@
+float64[6] stiffness
+float64[6] max_contact_wrench
+float64 max_linear_vel
+float64 max_angular_vel
+float64 max_linear_acc
+float64 max_angular_acc
+---
+bool success
+string message
+

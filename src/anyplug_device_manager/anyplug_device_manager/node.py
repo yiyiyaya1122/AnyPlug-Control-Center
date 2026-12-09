@@ -1,0 +1,263 @@
+"""ROS 2 device manager, with no dependency on the desktop application."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+from time import monotonic
+
+import rclpy
+from action_msgs.msg import GoalStatusArray
+from rclpy.executors import ExternalShutdownException
+from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rosidl_runtime_py.utilities import get_message
+from sensor_msgs.msg import CompressedImage, Image, JointState
+from std_msgs.msg import String
+
+from anyplug_interfaces.srv import ManageDevice
+
+from .machine_profile import parse_machine_profile
+from .registry import joint_hold, slot
+from .supervisor import Runtime, Supervisor
+
+STATUS = "/anyplug/device_manager/status"
+SERVICE = "/anyplug/device_manager/manage"
+TASK = "/task_action_server/_action/status"
+ARM_JOINT = "/robot/feedback_arm_joint"
+DOBOT_JOINT = "/joint_states_robot"
+DOBOT_STATUS = "/dobot_msgs_v4/msg/RobotStatus"
+TOOL_STATE = "/rgi_gripper_rot_driver/end_tool_dahuan_state_all"
+
+
+def rgb_topics(role):
+    return [f"/{role}/{suffix}" for suffix in (
+        "color/image_rect_raw", "color/image_raw", "color/color_raw",
+        "color/image_rect_raw/compressed", "color/image_raw/compressed", "color/color_raw/compressed",
+    )]
+
+
+def valid_image(message):
+    if isinstance(message, CompressedImage):
+        return len(message.data) > 4 and bytes(message.data[:2]) == b"\xff\xd8"
+    channels = {"rgb8": 3, "bgr8": 3, "mono8": 1, "8uc1": 1, "rgba8": 4, "bgra8": 4}
+    count = channels.get(message.encoding.lower(), 0)
+    return bool(count and message.width and message.height and message.step >= message.width * count
+                and len(message.data) >= message.height * message.step)
+
+
+class ManagerNode(Node):
+    def __init__(self):
+        super().__init__("anyplug_device_manager")
+        base = Path.home() / ".config/anyplug-control"
+        root = Path(self.declare_parameter("state_dir", str(base)).value).expanduser()
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock = (root / "manager.lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            self.lock.close()
+            raise ValueError(f"A manager already owns {root}") from error
+        self.supervisor = Supervisor(root / "devices.json", root / "logs")
+        self.feedback = {}
+        self.stationary = {}
+        self.arm_previous = None
+        self.dobot_link = None
+        self.sources = {}
+        self.external = {}
+        self.task_idle = None
+        self.control_worker = Runtime()
+        self.graph_due = 0.
+        self.status = self.create_publisher(String, STATUS, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_service(ManageDevice, SERVICE, self.manage)
+        self.create_subscription(GoalStatusArray, TASK, self.task_feedback,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.watch_type("flexiv_ros2_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
+        self.watch_type("dobot_msgs_v4/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
+                        "source install/dobot before starting the control center")
+        self.create_subscription(JointState, DOBOT_JOINT, self.dobot_joints, qos_profile_sensor_data)
+        self.watch_type("rgi_gripper_interfaces/msg/State", TOOL_STATE, self.tool_feedback)
+        self.create_timer(.25, self.poll)
+
+    def watch_type(self, name, topic, callback, hint="source the legacy overlay for hardware status"):
+        try:
+            cls = get_message(name)
+        except (ImportError, AttributeError):
+            self.get_logger().warning(f"{name} unavailable: {hint}")
+            return
+        self.create_subscription(cls, topic, callback, qos_profile_sensor_data)
+
+    def arm_model(self):
+        runtime = self.supervisor.runtimes.get("arm_main")
+        profile = runtime.active if runtime is not None and runtime.active else self.supervisor.profiles.get("arm_main")
+        return profile["model"] if profile else ""
+
+    def note_arm(self, message, count, label):
+        valid, still, self.arm_previous = joint_hold(message.position, message.velocity, count, self.arm_previous)
+        now = monotonic()
+        self.feedback["arm_main"] = (now, valid, f"Received {count} {label} joint positions" if valid else "Invalid joint feedback")
+        self.stationary["arm_main"] = (now, still)
+
+    def flexiv_joints(self, message):
+        if self.arm_model() != "dobot_pulsa7":
+            self.note_arm(message, 7, "Flexiv")
+
+    def dobot_status(self, message):
+        self.dobot_link = (monotonic(), bool(message.is_connected), bool(message.is_enable))
+
+    def dobot_joints(self, message):
+        if self.arm_model() != "dobot_pulsa7":
+            return
+        link = self.dobot_link
+        if link is None or monotonic() - link[0] >= 1.5 or not link[1]:
+            return
+        self.note_arm(message, 6, "Pulsa7")
+
+    def tool_feedback(self, message):
+        now = monotonic()
+        ready = bool(message.ready and not message.alarm)
+        self.feedback["tool_main"] = (now, ready, f"RGI position {message.pos}, angle {message.rot_deg}°"
+                                      if ready else f"RGI not ready, alarm {message.alarm}")
+        self.stationary["tool_main"] = (now, ready and not message.busy)
+
+    def task_feedback(self, message):
+        self.task_idle = all(goal.status in (4, 5, 6) for goal in message.status_list)
+
+    def may_stop(self, role):
+        if slot(role)[0] == "camera":
+            return True
+        item = self.stationary.get(role)
+        idle = self.task_idle is True if self.count_publishers(TASK) else True
+        return bool(idle and item and monotonic() - item[0] < 1.5 and item[1])
+
+    def inspect_graph(self):
+        graph = dict(self.get_topic_names_and_types())
+        for role in self.supervisor.runtimes:
+            kind, _ = slot(role)
+            if kind == "arm":
+                topic = DOBOT_JOINT if self.arm_model() == "dobot_pulsa7" else ARM_JOINT
+                self.external[role] = bool(self.count_publishers(topic))
+                continue
+            if kind == "tool":
+                self.external[role] = bool(self.count_publishers(TOOL_STATE))
+                continue
+            available = [topic for topic in rgb_topics(role)
+                         if topic in graph and self.count_publishers(topic)]
+            self.external[role] = bool(available)
+            topic = available[0] if available else None
+            previous = self.sources.get(role)
+            if previous and previous[0] != topic:
+                self.destroy_subscription(previous[1])
+                del self.sources[role]
+            if topic and role not in self.sources:
+                cls = Image if "sensor_msgs/msg/Image" in graph[topic] else CompressedImage
+                def frame(message, device=role):
+                    valid = valid_image(message)
+                    size = f" ({message.width}×{message.height})" if isinstance(message, Image) else ""
+                    self.feedback[device] = (monotonic(), valid, f"RGB feedback available{size}" if valid else "Invalid RGB frame")
+                qos = QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability)
+                self.sources[role] = (topic, self.create_subscription(cls, topic, frame, qos))
+
+    def poll(self):
+        if monotonic() >= self.graph_due:
+            self.inspect_graph()
+            self.graph_due = monotonic() + 1.
+        for role in self.supervisor.runtimes:
+            self.supervisor.monitor(role, self.external.get(role, False), self.feedback.get(role))
+        if self.control_worker.process and self.control_worker.process.poll() is not None:
+            code = self.control_worker.process.returncode
+            self.control_worker.process = None
+            self.control_worker.detail = f"Legacy control services exited with code {code}"
+        payload = self.supervisor.snapshot()
+        payload["control"] = {"running": self.control_worker.process is not None, "message": self.control_worker.detail}
+        self.status.publish(String(data=json.dumps(payload)))
+
+    def start_control(self):
+        existing = dict(self.get_service_names_and_types())
+        if any(name.endswith(("/arm_to_joint", "/tool_dahunn_ctrl")) for name in existing):
+            return "Existing legacy control services detected"
+        if self.control_worker.process:
+            return "Legacy control services are starting"
+        if not any(self.supervisor.runtimes[role].state == "Ready" for role in ("arm_main", "tool_main")):
+            raise ValueError("Start a managed robot or end effector and wait for feedback")
+        with (self.supervisor.logs / "control.log").open("w", encoding="utf-8") as log:
+            self.control_worker.process = subprocess.Popen(
+                ("ros2", "launch", "task_handle", "key_rgi_2.launch.py"), stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.control_worker.detail = "Legacy controls started; awaiting service discovery"
+        return self.control_worker.detail
+
+    def manage(self, request, response):
+        role, operation = request.device_id, request.operation
+        try:
+            if operation == "control":
+                if self.arm_model() == "dobot_pulsa7":
+                    if self.supervisor.runtimes["arm_main"].state not in ("Ready", "External"):
+                        raise ValueError("Start the Pulsa7 driver and wait for feedback")
+                    message = "Pulsa7 motion uses the Dobot driver. Manual control stays in this window."
+                else:
+                    message = self.start_control()
+            elif operation == "import":
+                if len(request.configuration_json.encode()) > 60_000:
+                    raise ValueError("Machine YAML exceeds 60 kB")
+                profiles, domain, skipped = parse_machine_profile(request.configuration_json)
+                self.supervisor.store(profiles)
+                message = f"Saved {len(profiles)} device configurations. Running drivers were left as-is."
+                if skipped:
+                    message += f" Disabled: {', '.join(skipped)}."
+                if domain is not None and str(domain) != os.environ.get("ROS_DOMAIN_ID", "0"):
+                    message += f" File ROS domain is {domain}; the current ROS domain was left unchanged."
+            else:
+                if role not in self.supervisor.runtimes:
+                    raise ValueError("Unknown device slot")
+                if operation == "save":
+                    if len(request.configuration_json) > 4096:
+                        raise ValueError("Configuration is too large")
+                    message = self.supervisor.save(role, request.model, json.loads(request.configuration_json))
+                elif operation == "start":
+                    self.inspect_graph()
+                    message = self.supervisor.start(role, self.external.get(role, False))
+                elif operation in ("stop", "restart"):
+                    message = self.supervisor.stop(role, restart=operation == "restart", allowed=self.may_stop(role))
+                elif operation == "log":
+                    message = self.supervisor.log_tail(role) or "No output in driver log yet"
+                else:
+                    raise ValueError("Unknown operation")
+            response.accepted, response.message = True, message
+        except (ValueError, KeyError, OSError, LookupError, TypeError) as error:
+            response.accepted, response.message = False, str(error)
+        return response
+
+    def shutdown_drivers(self):
+        for role, state in self.supervisor.runtimes.items():
+            if state.process and self.may_stop(role):
+                self.supervisor.send(state, signal.SIGINT)
+            elif state.process:
+                self.get_logger().warning(f"Leaving {role} running: stationary feedback not available")
+        if self.control_worker.process:
+            self.supervisor.send(self.control_worker, signal.SIGINT)
+        self.lock.close()
+
+
+def main():
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    def interrupted(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupted)
+    manager = None
+    try:
+        manager = ManagerNode()
+        rclpy.spin(manager)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    except (OSError, ValueError) as error:
+        print(f"Device manager could not start: {error}")
+        return 2
+    finally:
+        if manager:
+            manager.shutdown_drivers()
+            manager.destroy_node()
+        rclpy.try_shutdown()
+    return 0

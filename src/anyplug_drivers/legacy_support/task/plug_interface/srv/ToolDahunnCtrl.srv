@@ -1,0 +1,7 @@
+int32 grip_position #-1代表跳过
+int32 position_tolerance 10
+int32 rot_degree    #10024代表跳过
+int32 rotation_tolerance 2
+---
+bool success
+string message

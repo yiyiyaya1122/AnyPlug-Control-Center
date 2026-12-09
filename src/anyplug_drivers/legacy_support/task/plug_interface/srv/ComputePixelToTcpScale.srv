@@ -1,0 +1,6 @@
+int32 socket  # 1,2,3,4
+---
+bool success
+string message
+float64 x_m_per_pixel
+float64 y_m_per_pixel

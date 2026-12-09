@@ -1,0 +1,9 @@
+std_msgs/Header header
+
+# 需要设置的输出的索引
+int8[] index
+# 索引对应的输出值
+bool[] data
+---
+bool success
+string message

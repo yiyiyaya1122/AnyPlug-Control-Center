@@ -1,0 +1,222 @@
+import os
+from collections import defaultdict
+from time import monotonic
+from types import SimpleNamespace
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+
+from anyplug_ui.backend import MockBackend
+from anyplug_ui.legacy import (
+    LegacyBackend, allowed, axis_target, base_step, camera_topics, command_payload, discover_services, dobot_offsets,
+)
+from anyplug_ui.pages import LegacyArmPanel
+from anyplug_ui.widgets import ros_image
+
+
+def test_camera_discovery_raw_preferred_and_depth_opt_in():
+    graph = {
+        "/cam_0/color/image_rect_raw/compressed": ("sensor_msgs/msg/CompressedImage",),
+        "/cam_1/color/image_raw": ("sensor_msgs/msg/Image",),
+        "/cam_1/depth/image_rect_raw": ("sensor_msgs/msg/Image",),
+        "/camera_berxel/color/color_raw": ("sensor_msgs/msg/Image",),
+    }
+    sources = camera_topics(graph)
+    assert len(sources) == 5
+    assert sources["cam_0"]["RGB"][0].endswith("/compressed")
+    assert set(sources["cam_1"]) == {"RGB", "Depth"}
+    assert "RGB" in sources["camera_berxel"]
+    assert not sources["cam_3"]
+
+
+def test_rgb_stride_and_depth_decoding():
+    rgb = SimpleNamespace(encoding="rgb8", width=2, height=2, step=8, data=bytes(
+        [255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0]
+    ))
+    image = ros_image(rgb, "RGB")
+    assert image.pixelColor(0, 0).red() == 255
+    assert image.pixelColor(0, 1).blue() == 255
+    depth = SimpleNamespace(encoding="16UC1", width=2, height=1, step=6,
+                            is_bigendian=False, data=b"\x00\x00\xf4\x01\x00\x00")
+    image = ros_image(depth, "Depth")
+    assert image.pixelColor(0, 0).red() == 0
+    assert image.pixelColor(1, 0).red() > 0
+
+
+def test_mock_two_axes_and_legacy_command_gating():
+    app = QApplication.instance() or QApplication([])
+    backend = MockBackend(interval=0)
+    assert backend.command_axis("tool_main", "line", 300)
+    assert backend.command_axis("tool_main", "rotation", 90)
+    backend.tick(1)
+    line, rotary = backend.tool_axes["tool_main"]
+    assert line < 1000 and rotary > 0
+    assert backend.command_axis("tool_main", "stop_rotation", 0)
+    backend.tick(1)
+    assert backend.tool_axes["tool_main"] == (300, rotary)
+    assert axis_target("line", 300) == (300, 10024)
+    assert axis_target("rotation", 90) == (-1, 90)
+    assert axis_target("stop_rotation", 0) == (-1, 1024)
+    with pytest.raises(ValueError):
+        command_payload("joint", "nan,0,0,0,0,0,0")
+    with pytest.raises(ValueError):
+        command_payload("pose", "0,0,0,0,0,0,2")
+    timestamp = monotonic()
+    readbacks = {"cabinet": (timestamp, (False, True)), "joint": (timestamp, ((0,)*7, (), ())),
+                 "tool": (timestamp, (300, 90, True, 0))}
+    assert allowed("joint", True, True, "idle", readbacks)
+    assert not allowed("joint", True, True, "busy", readbacks)
+    assert not allowed("joint", False, True, "idle", readbacks)
+    readbacks["cabinet"] = (timestamp, (True, True))
+    assert not allowed("rgi", True, True, "idle", readbacks)
+
+
+def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    flexiv = pytest.importorskip("flexiv_ros2_interfaces.msg")
+    rgi = pytest.importorskip("rgi_gripper_interfaces.msg")
+    services = pytest.importorskip("plug_interface.srv")
+    from sensor_msgs.msg import Image
+    from std_msgs.msg import Int32MultiArray
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(190 + os.getpid() % 28))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    context = Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node("anyplug_fake_hardware", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    params = defaultdict(list)
+
+    def serve(kind, endpoint, capture):
+        def reply(request, response):
+            params[endpoint].append(capture(request))
+            response.success, response.message = True, "synthetic reply"
+            return response
+        return node.create_service(kind, endpoint, reply)
+
+    joint_service = "/task_handle_node/arm_to_joint"
+    rgi_service = "/task_handle_node/tool_dahunn_ctrl"
+    serve(services.ArmToJoint, joint_service, lambda request: tuple(request.position))
+    serve(services.ToolDahunnCtrl, rgi_service, lambda request: (request.grip_position, request.rot_degree))
+    node.create_subscription(Int32MultiArray, "/rgi_gripper_rot_driver/end_tool_dahuan_cmd",
+                             lambda msg: params["rgi_stop"].append(tuple(msg.data)), 1)
+    joint = node.create_publisher(flexiv.FlexivJointState, "/robot/feedback_arm_joint", 5)
+    cabinet = node.create_publisher(flexiv.FlexivState, "/cabinet/io_stat", 5)
+    tool = node.create_publisher(rgi.State, "/rgi_gripper_rot_driver/end_tool_dahuan_state_all", 5)
+    rgb = node.create_publisher(Image, "/cam_0/color/image_rect_raw", 1)
+    backend = LegacyBackend(controls=True)
+
+    def wait(predicate, seconds=10):
+        end = monotonic() + seconds
+        while monotonic() < end and not predicate():
+            joint.publish(flexiv.FlexivJointState(position=[0.1]*7))
+            cabinet.publish(flexiv.FlexivState(is_enable=True, is_estop=False))
+            tool.publish(rgi.State(ready=True, pos=300, rot_deg=90))
+            rgb.publish(Image(height=1, width=1, step=3, encoding="rgb8", data=[4, 50, 100]))
+            executor.spin_once(timeout_sec=.012)
+            QTest.qWait(20)
+        assert predicate()
+
+    try:
+        wait(lambda: backend.task_status == "idle" and "joint" in backend.endpoints and "joint" in backend.readbacks)
+        assert not backend.execute("joint", "0,0,0,0,0,0,0")
+        backend.arm_manual(True)
+        wait(lambda: backend.ready("joint") and backend.ready("rgi"))
+        assert backend.execute("joint", "0,0,0,0,0,0,0")
+        wait(lambda: bool(params[joint_service]) and not backend.pending)
+        assert params[joint_service][0] == (0.,)*7
+        assert backend.execute("rgi", ("line", 300))
+        wait(lambda: bool(params[rgi_service]) and not backend.pending)
+        assert params[rgi_service][0] == (300, 10024)
+        wait(lambda: backend.ready("rgi_stop"))
+        assert backend.execute("rgi_stop")
+        wait(lambda: bool(params["rgi_stop"]))
+        assert params["rgi_stop"][0] == (-1, 1024)
+        wait(lambda: backend.camera("cam_0", "RGB") is not None)
+        assert ros_image(backend.camera("cam_0", "RGB"), "RGB").pixelColor(0, 0).green() == 50
+    finally:
+        backend.close()
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()
+        app.processEvents()
+
+
+def test_base_step_buttons_send_one_base_frame_movel():
+    assert base_step("x", 1, 10) == "0.010000,0.000000,0.000000,0.000000,0.000000,0.000000"
+    assert command_payload("delta", base_step("y", -1, 5)) == (0.0, -0.005, 0.0, 0.0, 0.0, 0.0)
+    assert command_payload("delta", base_step("z", 1, 1))[2] == 0.001
+    with pytest.raises(ValueError):
+        base_step("x", 1, 51)
+
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Fake:
+        def execute(self, key, entry=None):
+            calls.append((key, entry))
+            return True
+
+        def ready(self, key):
+            return key == "delta"
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {}
+
+    panel = LegacyArmPanel(Fake())
+    panel.resize(280, 640)
+    panel.show()
+    app.processEvents()
+    assert panel.nudges[("x", 1)].isEnabled()
+    QTest.mouseClick(panel.nudges[("x", 1)], Qt.LeftButton)
+    panel.step.setValue(5)
+    QTest.mouseClick(panel.nudges[("y", -1)], Qt.LeftButton)
+    assert calls == [
+        ("delta", "0.010000,0.000000,0.000000,0.000000,0.000000,0.000000"),
+        ("delta", "0.000000,-0.005000,0.000000,0.000000,0.000000,0.000000"),
+    ]
+    panel.backend.ready = lambda key: False
+    panel.refresh()
+    assert not panel.nudges[("z", 1)].isEnabled()
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def test_pulsa_steps_use_the_cr_relative_move_service():
+    assert dobot_offsets(command_payload("delta", base_step("x", 1, 10))) == (10, 0, 0, 0, 0, 0)
+    services = {
+        "/dobot_bringup_ros2/srv/RelMovLUser": ("dobot_msgs_v4/srv/RelMovLUser",),
+        "/dobot_bringup_ros2/srv/Stop": ("dobot_msgs_v4/srv/Stop",),
+        "/task_handle_node/arm_movel": ("plug_interface/srv/ArmMovel",),
+    }
+    pulsa = discover_services(services, "dobot_pulsa7")
+    flexiv = discover_services(services, "flexiv_rizon4")
+    assert set(pulsa) == {"delta", "stop"}
+    assert pulsa["delta"][0].endswith("/RelMovLUser")
+    assert flexiv["delta"][0].endswith("/arm_movel")
+    assert "stop" not in flexiv
+
+
+def test_controller_status_explains_estop_and_disabled_state():
+    backend = SimpleNamespace(
+        readbacks={"cabinet": (monotonic(), (True, False))},
+        controls=True, manual=True, task_status="idle", endpoints={"pose"},
+    )
+    assert "E-stop active" in LegacyBackend.arm_control_reason(backend)
+    backend.readbacks["cabinet"] = (monotonic(), (False, False))
+    assert "disabled" in LegacyBackend.arm_control_reason(backend)
+    backend.managed_device = lambda role: {"saved": {"model": "dobot_pulsa7"}}
+    backend.readbacks = {}
+    backend.endpoints = set()
+    assert "Pulsa7" in LegacyBackend.arm_control_reason(backend)

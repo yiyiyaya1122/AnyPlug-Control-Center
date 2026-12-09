@@ -1,0 +1,7 @@
+string device_id
+string operation
+string model
+string configuration_json
+---
+bool accepted
+string message

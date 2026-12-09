@@ -1,0 +1,16 @@
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/package.xml
+!/README.md
+!/src/
+!/include/
+!/launch/
+!/msg/
+!/srv/
+!/action/
+!/config/
+!/thirdParty/
+!/scripts/
+!/docs/
+

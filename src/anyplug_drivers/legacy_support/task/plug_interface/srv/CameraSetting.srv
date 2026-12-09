@@ -1,0 +1,7 @@
+bool cam_1 false
+bool cam_2 false
+bool cam_3 false
+bool cam_4 false
+---
+bool success
+string message

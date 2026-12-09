@@ -1,0 +1,7 @@
+geometry_msgs/Pose target_pose
+float64 linear_vel #取值范围 0.1~ 2.0
+int16 tool_rotation #取值范围 -90～ 270
+string zone_radius  #默认Z50
+---
+bool success
+string message

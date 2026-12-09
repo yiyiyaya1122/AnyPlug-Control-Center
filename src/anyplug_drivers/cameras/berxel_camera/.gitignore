@@ -1,0 +1,12 @@
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/package.xml
+!/src/
+!/include/
+!/launch/
+!/config/
+!/rviz/
+!/thirdParty/
+!/scripts/
+!/test/

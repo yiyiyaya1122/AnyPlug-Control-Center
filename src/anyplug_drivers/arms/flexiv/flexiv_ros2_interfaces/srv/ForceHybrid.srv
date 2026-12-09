@@ -1,0 +1,35 @@
+# ============================================================
+# ForceHybrid 力位混合控制服务
+# 控制机器人以力位混合模式沿直线移动 TCP 经过路点至目标位姿，并在力控方向上施加力。
+# 未赋值的可选参数使用 Flexiv ForceHybrid primitive 默认值。
+# ============================================================
+
+# ----- 必填：目标 TCP 位姿（世界坐标系，位置 m，姿态四元数） -----
+geometry_msgs/Pose target_pose
+
+# ----- 可选：中间路径点（世界坐标系）-----
+geometry_msgs/Pose[] waypoints
+
+# ----- 可选：路点对应力/力矩（按 waypoint 顺序，6*n 展开：fx,fy,fz,mx,my,mz,...） -----
+float64[] waypoint_wrenches
+
+# ----- 可选：运动参数（<=0 或空字符串表示使用默认值） -----
+float64 linear_vel
+float64 linear_acc
+string zone_radius
+int32 target_toler_level
+float64 angular_vel_deg
+float64 jnt_acc_multiplier
+
+# ----- 力控参数 -----
+string force_coord
+int32[6] force_axis
+float64[6] target_wrench
+float64[6] stiffness_scale
+int32[6] enable_max_wrench
+float64[6] max_contact_wrench
+float64[3] max_vel_force_dir
+
+---
+bool success
+string message

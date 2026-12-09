@@ -1,0 +1,17 @@
+---
+# 是否检测到卡扣，检测到为成功，未检测到为失败
+bool success
+# 状态或错误信息
+string message
+# 置信度最高的卡扣类型
+string best_type
+# 置信度最高的检测结果，未检测到时为 0.0
+float32 best_confidence
+# 置信度最高的检测框 [x1, y1, x2, y2]，像素坐标，未检测到时为空
+float32[] best_bbox
+# 所有检测结果的类型
+string[] types
+# 所有检测结果的置信度
+float32[] confidences
+# 所有检测框，按 [x1, y1, x2, y2, x1, y1, x2, y2, ...] 展平
+float32[] bboxes

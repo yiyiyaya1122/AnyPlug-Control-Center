@@ -1,0 +1,61 @@
+# ============================================================
+# SearchHole 搜孔服务（自定义两阶段实现，不依赖 SearchHole primitive 授权）
+#
+# Phase 1：沿接触轴慢速下压，直到 |力增量| > contact_force，记录接触位置 A
+# Phase 2：从当前 TCP 沿搜索轴每步 2mm 步进；
+#          稳定后若 |力增量| < 0.5 * contact_force → 找到孔位
+#
+# phase:
+#   all/空   — 一次做完 Phase1+Phase2（兼容旧行为树）
+#   contact  — 只做 Phase1，接触后停住并放锁，便于中间做左右对齐
+#   slide    — 只做 Phase2；从当前位姿起步，力不够则先短按再滑
+# ============================================================
+
+# ----- 输入参数 -----
+
+# 接触轴方向（TCP坐标系 X/Y/Z），VEC_3i，默认 [0, 0, 1]（Z轴向下接触）
+int32[3] contact_axis
+
+# 接触力阈值 N，|力增量| 超过此值即视为建立接触，默认 5，范围 [1, 50]
+float64 contact_force
+
+# 搜索轴方向（TCP坐标系，须垂直于接触轴），VEC_3d，默认 [1.0, 0.0, 0.0]
+float64[3] search_axis
+
+# Phase1 接近速度 m/s，默认 0.005，范围 [0.001, 0.05]
+float64 max_vel_force_dir
+
+# 笛卡尔阻抗刚度系数，默认 1.0，范围 [0.1, 1]
+float64 search_stiff_ratio
+
+# Phase2 最大搜索范围 m（超过此范围仍未找到则失败），默认 0.05
+float64 max_search_range
+
+# 启用最大接触力/力矩保护（X,Y,Z,Rx,Ry,Rz），VEC_6i，默认全 0（不启用）
+int32[6] enable_max_wrench
+
+# 最大接触力/力矩（Fx,Fy,Fz,Mx,My,Mz），VEC_6d N/Nm，默认 [150,150,150,40,40,40]
+float64[6] max_contact_wrench
+
+# 总超时 ms，<=0 时使用默认值 60000
+int32 timeout_ms
+
+# 执行阶段：all/空=一次做完，contact=只下压，slide=只前滑
+string phase
+
+---
+# ----- 返回结果 -----
+bool success
+string message
+
+# Phase1 接触轴推进距离 m
+float64 push_dis
+
+# Phase2 末次力增量 N（找到孔时接近 0）
+float64 search_resis_force
+
+# 是否已终止（找到孔或超时）
+bool terminated
+
+# 是否超时未找到
+bool lost_contact

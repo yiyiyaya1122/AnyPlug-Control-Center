@@ -1,0 +1,6 @@
+string name
+string params_yaml
+---
+bool success
+string message
+
