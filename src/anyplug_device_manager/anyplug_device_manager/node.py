@@ -64,7 +64,7 @@ class ManagerNode(Node):
         self.feedback = {}
         self.stationary = {}
         self.arm_previous = None
-        self.dobot_link = None
+        self.dobot_status_at = None
         self.sources = {}
         self.external = {}
         self.task_idle = None
@@ -104,15 +104,16 @@ class ManagerNode(Node):
         if self.arm_model() != "dobot_pulsa7":
             self.note_arm(message, 7, "Flexiv")
 
-    def dobot_status(self, message):
-        self.dobot_link = (monotonic(), bool(message.is_connected), bool(message.is_enable))
+    def dobot_status(self, _message):
+        self.dobot_status_at = monotonic()
 
     def dobot_joints(self, message):
         if self.arm_model() != "dobot_pulsa7":
             return
-        link = self.dobot_link
-        if link is None or monotonic() - link[0] >= 1.5 or not link[1]:
+        if self.dobot_status_at is None or monotonic() - self.dobot_status_at >= 1.5:
             return
+        # The driver publishes joint positions only from validated live feedback.
+        # Port 29999 readiness is a separate condition for manual commands.
         self.note_arm(message, 6, "Pulsa7")
 
     def tool_feedback(self, message):

@@ -38,7 +38,10 @@ SERVICE_NAMES = {
 DOBOT_MOTION = {
     "delta": ("/dobot_bringup_ros2/srv/RelMovLUser", "dobot_msgs_v4/srv/RelMovLUser"),
     "stop": ("/dobot_bringup_ros2/srv/Stop", "dobot_msgs_v4/srv/Stop"),
+    "pulsa_joints": ("/dobot_bringup_ros2/srv/RelJointMovJ", "dobot_msgs_v4/srv/RelJointMovJ"),
+    "pulsa_speed": ("/dobot_bringup_ros2/srv/VelJ", "dobot_msgs_v4/srv/VelJ"),
 }
+PULSA_LIMITS_DEG = ((-180., 180.), (-165., 165.), (-160., 160.), (-200., 200.), (-360., 360.), (-360., 360.))
 
 
 def discover_services(services, arm_model):
@@ -57,6 +60,34 @@ def discover_services(services, arm_model):
         if len(endpoints) == 1:
             available[key] = (endpoints[0], type_)
     return available
+
+
+def joint_targets_deg(text):
+    """Parse one copyable line of six absolute joint angles in degrees."""
+    parts = text.replace("°", " ").replace(",", " ").split()
+    if len(parts) != 6:
+        raise ValueError("Enter six joint angles in degrees: J1, J2, J3, J4, J5, J6")
+    try:
+        return tuple(float(part) for part in parts)
+    except ValueError:
+        raise ValueError("Joint angles must be numbers in degrees") from None
+
+
+def pulsa_joint_deltas(targets_deg, current_rad):
+    """Absolute degree targets become RelJointMovJ offsets from the current radian feedback."""
+    if len(targets_deg) != 6 or len(current_rad) < 6:
+        raise ValueError("Pulsa7 needs six target angles and current joint feedback")
+    deltas = []
+    for index, (target, now) in enumerate(zip(targets_deg, current_rad[:6])):
+        target = float(target)
+        low, high = PULSA_LIMITS_DEG[index]
+        if not isfinite(target) or not low <= target <= high:
+            raise ValueError(f"J{index + 1} must be between {low:.0f}° and {high:.0f}°")
+        delta = target - degrees(now)
+        if not isfinite(delta):
+            raise ValueError(f"J{index + 1} offset is not a finite angle")
+        deltas.append(delta)
+    return tuple(deltas)
 
 
 def dobot_offsets(payload):
@@ -119,6 +150,13 @@ def command_payload(key, entry):
         return (entry,)
     if key == "rgi":
         return axis_target(*entry)
+    if key == "pulsa_joints":
+        speed, *deltas = entry
+        speed = int(speed)
+        deltas = tuple(float(value) for value in deltas)
+        if not 1 <= speed <= 100 or len(deltas) != 6 or any(not isfinite(value) for value in deltas):
+            raise ValueError("Joint move must use speed 1–100 and six finite degree offsets")
+        return (speed, *deltas)
     expected = {"joint": 7, "pose": 7, "delta": 6, "tool_delta": 6}[key]
     values = tuple(float(part.strip()) for part in entry.split(","))
     if len(values) != expected or not all(isfinite(number) for number in values):
@@ -156,6 +194,8 @@ def allowed(key, controls, manual, task_status, readbacks):
         if tool is None:
             return False
         return key != "rgi" or (tool[2] and tool[3] == 0)
+    if key == "pulsa_joints":
+        return cabinet[1] and read("joint") is not None
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
 
 
@@ -192,6 +232,7 @@ class LegacyBackend(Backend):
         self.stop_requested = Event()
         self.rgi_stop_requested = Event()
         self.results = deque(maxlen=16)
+        self.pulsa_motion_error = ''
         self.stop_worker = Event()
         self.incoming = {}
         self.tool_axes = {}
@@ -271,7 +312,7 @@ class LegacyBackend(Backend):
         if self.task_status == "busy" and self.manual:
             self.arm_manual(False)
 
-        for name in ("joint", "tcp", "cabinet", "tool", "mode"):
+        for name in ("joint", "tcp", "cabinet", "tool", "mode", "dobot_dashboard"):
             value = new(name)
             if value:
                 self.readbacks[name] = value
@@ -284,6 +325,9 @@ class LegacyBackend(Backend):
             key, success, message = self.results.popleft()
             if key not in ("stop", "rgi_stop"):
                 self.pending = False
+            if key in ("delta", "pulsa_joints") and not success and self.arm_model() == PULSA:
+                self.pulsa_motion_error = message
+                self.arm_manual(False)
             self.log("INFO" if success else "WARNING", "workcell", key, message)
 
         try:
@@ -375,6 +419,12 @@ class LegacyBackend(Backend):
 
     def arm_control_reason(self):
         pulsa = LegacyBackend.arm_model(self) == PULSA
+        if pulsa:
+            if getattr(self, "pulsa_motion_error", ""):
+                return self.pulsa_motion_error
+            dashboard = self.readbacks.get("dobot_dashboard")
+            if dashboard and monotonic() - dashboard[0] < 1.5 and not dashboard[1]:
+                return "Pulsa7 control not ready. Confirm TCP/IP remote mode and check Driver logs (port 29999)."
         cabinet = self.readbacks.get("cabinet")
         if not cabinet or monotonic() - cabinet[0] >= 1.5:
             return "No recent Pulsa7 status" if pulsa else "No recent Flexiv cabinet safety feedback"
@@ -389,7 +439,7 @@ class LegacyBackend(Backend):
             return "Automatic task active or idle state unknown."
         if not self.manual:
             return "Enable Manual control after confirming on-site authorization."
-        motion = {"delta"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
+        motion = {"delta", "pulsa_joints"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
         if not self.endpoints & motion:
             if pulsa:
                 return "Pulsa7 RelMovLUser is unavailable. Check the Dobot driver log."
@@ -398,11 +448,13 @@ class LegacyBackend(Backend):
             return message or "Motion services unavailable. Check task_handle and Driver logs."
         if self.pending:
             return "Waiting for a legacy service reply."
-        return ("Commands go to Pulsa7 RelMovLUser in user frame 0." if pulsa else
+        return ("Commands go to Pulsa7. Base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
                 "Commands go to the legacy ROS services. Review the event log for controller replies.")
 
     def arm_manual(self, enabled):
         self.manual = bool(enabled and self.controls and self.task_status == "idle")
+        if self.manual:
+            self.pulsa_motion_error = ""
         self.owner = "Manual (legacy)" if self.manual else "View only"
         self.changed.emit()
 
@@ -498,8 +550,12 @@ class LegacyBackend(Backend):
                     record("error", f"Missing {type_}; source install/dobot/local_setup.bash before the control center")
                     return
                 node.create_subscription(message, topic, accept, qos_profile_sensor_data)
-            watch_pulsa("dobot_msgs_v4/msg/RobotStatus", "/dobot_msgs_v4/msg/RobotStatus",
-                        lambda m: pulsa_only("cabinet", (False, bool(m.is_enable))) if m.is_connected else None)
+            def pulsa_status(msg):
+                if self._ros_arm_model() == PULSA:
+                    record("dobot_dashboard", bool(msg.is_connected))
+                    record("cabinet", (False, bool(msg.is_connected and msg.is_enable)))
+
+            watch_pulsa("dobot_msgs_v4/msg/RobotStatus", "/dobot_msgs_v4/msg/RobotStatus", pulsa_status)
             watch_pulsa("dobot_msgs_v4/msg/ToolVectorActual", "/dobot_msgs_v4/msg/ToolVectorActual",
                         lambda m: pulsa_only("tcp", (m.x / 1000., m.y / 1000., m.z / 1000.)))
             subscribe("mode", "std_msgs/msg/String", "/robot/status_mode", lambda m: m.data)
@@ -610,6 +666,52 @@ class LegacyBackend(Backend):
             self.incoming["error"] = (monotonic(), str(error))
 
     @staticmethod
+    def _service_ready(node, clients, get_service, endpoint):
+        path, type_ = endpoint
+        if path not in clients:
+            clients[path] = node.create_client(get_service(type_), path)
+        return clients[path].service_is_ready()
+
+    @staticmethod
+    def _pulsa_message(reply):
+        if reply.res == 0:
+            return True, "Pulsa7 controller accepted the command"
+        if reply.res == -32001:
+            return False, "Pulsa7 did not confirm the command. Verify arm position before retrying."
+        if reply.res == -32002:
+            return False, "Pulsa7 command channel unavailable. Check TCP/IP remote mode."
+        return False, f"Pulsa7 controller rejected the command (code {reply.res})"
+
+    @staticmethod
+    def _send_pulsa(node, clients, get_service, endpoint, record, key, payload, then=None):
+        path, type_ = endpoint
+        result_key = "pulsa_joints"
+        try:
+            if not LegacyBackend._service_ready(node, clients, get_service, endpoint):
+                record("result", (result_key, False, "Waiting for legacy service discovery; retry"))
+                return
+            req = get_service(type_).Request()
+            if key == "pulsa_speed":
+                req.r = int(payload[0])
+            else:
+                req.a, req.b, req.c, req.d, req.e, req.f = payload
+                req.param_value = []
+
+            def done(future):
+                try:
+                    accepted, message = LegacyBackend._pulsa_message(future.result())
+                    if accepted and then:
+                        then()
+                        return
+                    record("result", (result_key, accepted, message))
+                except Exception as error:
+                    record("result", (result_key, False, str(error)))
+
+            clients[path].call_async(req).add_done_callback(done)
+        except Exception as error:
+            record("result", (result_key, False, str(error)))
+
+    @staticmethod
     def request(node, clients, get_service, available, record, key, payload):
         if key not in available:
             record("result", (key, False, "Legacy service unavailable"))
@@ -622,6 +724,20 @@ class LegacyBackend(Backend):
             client = clients[path]
             if not client.service_is_ready():
                 record("result", (key, False, "Waiting for legacy service discovery; retry"))
+                return
+            if key == "pulsa_joints":
+                speed, deltas = int(payload[0]), payload[1:]
+                joint_call = (path, type_)
+
+                def send_joints():
+                    LegacyBackend._send_pulsa(node, clients, get_service, joint_call, record, key, deltas)
+
+                speed_call = available.get("pulsa_speed")
+                if speed_call and LegacyBackend._service_ready(node, clients, get_service, speed_call):
+                    LegacyBackend._send_pulsa(
+                        node, clients, get_service, speed_call, record, "pulsa_speed", (speed,), send_joints)
+                else:
+                    send_joints()
                 return
             req = cls.Request()
             if key == "joint":
@@ -644,9 +760,8 @@ class LegacyBackend(Backend):
                 try:
                     reply = future.result()
                     if hasattr(reply, "res") and not hasattr(reply, "success"):
-                        accepted = reply.res == 0
-                        record("result", (key, accepted, "Pulsa7 command accepted" if accepted else
-                                          f"Pulsa7 command rejected, code {reply.res}"))
+                        accepted, message = LegacyBackend._pulsa_message(reply)
+                        record("result", (key, accepted, message))
                     else:
                         record("result", (key, reply.success, reply.message or "Legacy service replied"))
                 except Exception as error:

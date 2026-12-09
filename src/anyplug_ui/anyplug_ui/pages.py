@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .backend import CAPTIONS, KINDS, STEPS, save_profile
-from .legacy import base_step
+from .legacy import PULSA, base_step, joint_targets_deg, pulsa_joint_deltas
 from .scene import RobotScene
 from .theme import icon
 from .widgets import (
@@ -280,7 +280,23 @@ class LegacyArmPanel(QWidget):
             button = action(title, lambda: backend.execute(key, payload() if payload else None))
             self.buttons[key] = button
             return button
-        layout = column(label("Controller mode", "caption"), row(self.mode, control("mode", "Apply", self.mode.currentData)))
+        flexiv = column(
+            label("Controller mode", "caption"),
+            row(self.mode, control("mode", "Apply", self.mode.currentData)),
+            spacing=4,
+        )
+        for key, title, hint in (
+            ("joint", "Joint target · rad", "j1,j2,j3,j4,j5,j6,j7"),
+            ("pose", "TCP pose · m, XYZW", "x,y,z,qx,qy,qz,qw"),
+            ("delta", "Base relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
+            ("tool_delta", "Tool relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
+        ):
+            edit = QLineEdit(placeholderText=hint)
+            flexiv.addWidget(label(title, "caption"))
+            flexiv.addLayout(row(edit, control(key, "Send", edit.text)))
+        flexiv.addLayout(row(control("reset", "Reset pose"), control("zero", "Zero F/T")))
+        self.flexiv_box = wrap(flexiv)
+        layout = column()
         self.step = QSpinBox()
         self.step.setRange(1, 50)
         self.step.setValue(10)
@@ -307,16 +323,53 @@ class LegacyArmPanel(QWidget):
         layout.addLayout(row(self.nudges[("x", 1)], self.nudges[("x", -1)]))
         layout.addLayout(row(self.nudges[("y", 1)], self.nudges[("y", -1)]))
         layout.addLayout(row(self.nudges[("z", 1)], self.nudges[("z", -1)]))
-        for key, title, hint in (
-            ("joint", "Joint target · rad", "j1,j2,j3,j4,j5,j6,j7"),
-            ("pose", "TCP pose · m, XYZW", "x,y,z,qx,qy,qz,qw"),
-            ("delta", "Base relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
-            ("tool_delta", "Tool relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
-        ):
-            edit = QLineEdit(placeholderText=hint)
-            layout.addWidget(label(title, "caption"))
-            layout.addLayout(row(edit, control(key, "Send", edit.text)))
-        layout.addLayout(row(control("reset", "Reset pose"), control("zero", "Zero F/T")))
+        self.joint_note = ""
+        self.joint_line = QLineEdit(placeholderText="J1, J2, J3, J4, J5, J6")
+        self.joint_line.setToolTip("Six absolute joint angles in degrees, separated by commas or spaces.")
+        self.joint_speed = QSpinBox()
+        self.joint_speed.setRange(1, 100)
+        self.joint_speed.setValue(20)
+        self.joint_speed.setSuffix(" %")
+        self.joint_speed.setToolTip("VelJ ratio sent before the joint move. Lower is slower.")
+        joint_layout = column(label("Joint angles", "caption"), spacing=4)
+        joint_layout.addWidget(label("One line of absolute degrees: J1, J2, J3, J4, J5, J6", "muted", wrap=True))
+        joint_layout.addWidget(self.joint_line)
+        joint_layout.addLayout(row(label("VelJ", "mono"), self.joint_speed))
+
+        def use_current(*_args):
+            sample = self.backend.readbacks.get("joint")
+            positions = sample[1][0] if sample else ()
+            if len(positions) < 6:
+                self.joint_note = "No current Pulsa7 joint feedback."
+                self.refresh()
+                return
+            self.joint_line.setText(", ".join(f"{degrees(value):.2f}" for value in positions[:6]))
+            self.joint_line.selectAll()
+            self.joint_note = ""
+            self.refresh()
+
+        def send_joints(*_args):
+            sample = self.backend.readbacks.get("joint")
+            positions = sample[1][0] if sample else ()
+            try:
+                deltas = pulsa_joint_deltas(joint_targets_deg(self.joint_line.text()), positions)
+            except ValueError as error:
+                self.joint_note = str(error)
+                self.refresh()
+                return
+            self.joint_note = ""
+            self.backend.execute("pulsa_joints", (self.joint_speed.value(), *deltas))
+
+        current = action("Use current", use_current)
+        move = action("Move to angles", send_joints)
+        move.setToolTip("Sends VelJ, then one relative joint move from the current angles to these targets.")
+        self.buttons["pulsa_joints"] = move
+        joint_layout.addLayout(row(current, move))
+        self.joint_box = wrap(joint_layout)
+        self.model_panels = {"flexiv_rizon4": self.flexiv_box, PULSA: self.joint_box}
+        for panel in self.model_panels.values():
+            panel.setVisible(False)
+            layout.addWidget(panel)
         layout.addWidget(control("stop", "Robot stop"))
         self.info = label("", "muted", wrap=True)
         layout.addWidget(self.info)
@@ -330,9 +383,13 @@ class LegacyArmPanel(QWidget):
         step_ready = self.backend.ready("delta")
         for button in self.nudges.values():
             button.setEnabled(step_ready)
+        model = getattr(self.backend, "arm_model", lambda: "")()
+        for name, panel in self.model_panels.items():
+            panel.setVisible(name == model)
         mode = self.backend.readbacks.get("mode")
         status = f"Reported mode: {mode[1]}\n" if mode else ""
-        self.info.setText(status + self.backend.arm_control_reason())
+        note = f"{self.joint_note}\n" if self.joint_note else ""
+        self.info.setText(note + status + self.backend.arm_control_reason())
 
 
 class Robot(DevicePage):
@@ -907,7 +964,8 @@ class Settings(Page):
             return
         if not self.backend.interactive:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Load workcell YAML", filter="YAML (*.yaml *.yml)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load workcell YAML", filter="YAML (*.yaml *.yml)", options=QFileDialog.DontUseNativeDialog)
         if path:
             try:
                 if not self.backend.import_profile(path):
@@ -920,7 +978,9 @@ class Settings(Page):
     def save_profile(self):
         if not self.backend.interactive:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export workcell YAML", f"{self.backend.profile.id}.yaml", "YAML (*.yaml)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export workcell YAML", f"{self.backend.profile.id}.yaml", "YAML (*.yaml)",
+            options=QFileDialog.DontUseNativeDialog)
         if path:
             try:
                 save_profile(Path(path), self.backend.profile)

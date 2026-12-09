@@ -14,17 +14,40 @@ TONES = {
 }
 
 
+def model_catalog(snapshot):
+    """Use the installed model list. A manager started earlier still publishes the old list."""
+    published = (snapshot or {}).get("models") or {}
+    try:
+        from anyplug_device_manager.registry import MODELS
+    except ImportError:
+        return published, ""
+    notice = ""
+    if "dobot_pulsa7" in MODELS and "dobot_pulsa7" not in published:
+        notice = ("Device Manager is still running the previous build. "
+                  "Quit the whole managed launcher and start it again before saving PULSA 7.")
+    return MODELS, notice
+
+
 class ConfigurationDialog(QDialog):
-    def __init__(self, models, device, parent=None):
+    def __init__(self, models, device, parent=None, notice=""):
         super().__init__(parent)
         self.setWindowTitle(f"Configure {device['label']}")
+        self.setMinimumWidth(460)
         self.models = models
         self.saved = device.get("saved") or {}
         self.model = QComboBox()
+        self.model.setMinimumWidth(240)
+        self.model.setMinimumHeight(32)
         for key, schema in models.items():
             if schema.get("kind") == device["kind"]:
                 self.model.addItem(schema["label"], key)
+        popup = self.model.view()
+        popup.setStyleSheet("background: #121a22; color: #f4f8fb; selection-background-color: #1d6f84; selection-color: #ffffff;")
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+        if notice:
+            layout.addWidget(label(notice, "muted", wrap=True))
         layout.addLayout(row(label("Manufacturer / Model"), self.model))
         self.form = QFormLayout()
         layout.addLayout(self.form)
@@ -127,7 +150,8 @@ class ManagedDevicePanel(QWidget):
             return
         backend = self.backend
         if operation == "save":
-            dialog = ConfigurationDialog(backend.manager_snapshot["models"], device, self)
+            models, notice = model_catalog(backend.manager_snapshot)
+            dialog = ConfigurationDialog(models, device, self, notice)
             if dialog.exec_() == QDialog.Accepted:
                 backend.request_manager(device["id"], operation, dialog.model.currentData(), dialog.configuration())
         elif operation in ("start", "restart") and device["kind"] in ("arm", "tool"):

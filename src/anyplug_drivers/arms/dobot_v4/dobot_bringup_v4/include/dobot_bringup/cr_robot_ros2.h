@@ -153,7 +153,10 @@ public:
     void init();
     void getJointState(double *point);
     bool isEnable() const;
+    void checkDashboard();
+    void enableOnStartup();
     bool isConnected() const;
+    std::shared_ptr<const RealTimeData> feedback() const;
     void getToolVectorActual(double *val);
 
 protected:

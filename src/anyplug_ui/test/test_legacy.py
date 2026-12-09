@@ -11,8 +11,11 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from anyplug_ui.backend import MockBackend
+from math import radians
+
 from anyplug_ui.legacy import (
     LegacyBackend, allowed, axis_target, base_step, camera_topics, command_payload, discover_services, dobot_offsets,
+    joint_targets_deg, pulsa_joint_deltas,
 )
 from anyplug_ui.pages import LegacyArmPanel
 from anyplug_ui.widgets import ros_image
@@ -206,6 +209,106 @@ def test_pulsa_steps_use_the_cr_relative_move_service():
     assert pulsa["delta"][0].endswith("/RelMovLUser")
     assert flexiv["delta"][0].endswith("/arm_movel")
     assert "stop" not in flexiv
+
+
+def test_pulsa_joint_angles_are_sent_relative_to_feedback():
+    current = tuple(radians(value) for value in (0, -20, 40, 0, 30, 0))
+    targets = (5, -20, 40, 0, 30, 10)
+    assert joint_targets_deg("5, -20, 40, 0, 30, 10") == targets
+    assert joint_targets_deg("5 -20 40 0 30 10") == targets
+    assert pulsa_joint_deltas(targets, current) == pytest.approx((5, 0, 0, 0, 0, 10))
+    wide = pulsa_joint_deltas((60, -20, 40, 0, 30, 0), current)
+    assert wide == pytest.approx((60, 0, 0, 0, 0, 0), abs=1e-6)
+    assert command_payload("pulsa_joints", (20, *wide))[1] == pytest.approx(60)
+    services = {
+        "/dobot_bringup_ros2/srv/RelJointMovJ": ("dobot_msgs_v4/srv/RelJointMovJ",),
+        "/dobot_bringup_ros2/srv/VelJ": ("dobot_msgs_v4/srv/VelJ",),
+    }
+    found = discover_services(services, "dobot_pulsa7")
+    assert found["pulsa_joints"][0].endswith("RelJointMovJ")
+    assert found["pulsa_speed"][0].endswith("VelJ")
+    assert "pulsa_joints" not in discover_services(services, "flexiv_rizon4")
+
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Fake:
+        def execute(self, key, entry=None):
+            calls.append((key, entry))
+            return True
+
+        def ready(self, key):
+            return key == "pulsa_joints"
+
+        def arm_model(self):
+            return "dobot_pulsa7"
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {"joint": (0, (current, (), ()))}
+
+    panel = LegacyArmPanel(Fake())
+    panel.resize(280, 900)
+    panel.show()
+    app.processEvents()
+    assert panel.joint_box.isVisible()
+    assert not panel.flexiv_box.isVisible()
+    assert panel.nudges[("x", 1)].isVisible()
+    assert panel.buttons["stop"].isVisible()
+    panel.joint_line.setText("5, -20, 40, 0, 30, 10")
+    QTest.mouseClick(panel.buttons["pulsa_joints"], Qt.LeftButton)
+    assert calls[0][0] == "pulsa_joints"
+    assert calls[0][1][0] == 20
+    assert calls[0][1][1:] == pytest.approx((5, 0, 0, 0, 0, 10))
+    panel.joint_line.setText("60, -20, 40, 0, 30, 0")
+    QTest.mouseClick(panel.buttons["pulsa_joints"], Qt.LeftButton)
+    assert calls[1][1][1:] == pytest.approx((60, 0, 0, 0, 0, 0), abs=1e-6)
+    panel.joint_line.setText("1, 2")
+    QTest.mouseClick(panel.buttons["pulsa_joints"], Qt.LeftButton)
+    assert len(calls) == 2
+    assert "six joint angles" in panel.joint_note
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def test_motion_panel_shows_only_the_configured_arm_model():
+    app = QApplication.instance() or QApplication([])
+
+    class Fake:
+        model = "flexiv_rizon4"
+
+        def ready(self, key):
+            return False
+
+        def arm_model(self):
+            return self.model
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {}
+
+    backend = Fake()
+    panel = LegacyArmPanel(backend)
+    panel.show()
+    app.processEvents()
+    assert panel.flexiv_box.isVisible()
+    assert not panel.joint_box.isVisible()
+    assert panel.nudges[("z", 1)].isVisible()
+    backend.model = "dobot_pulsa7"
+    panel.refresh()
+    assert panel.joint_box.isVisible()
+    assert not panel.flexiv_box.isVisible()
+    backend.model = "future_arm"
+    panel.refresh()
+    assert not panel.joint_box.isVisible()
+    assert not panel.flexiv_box.isVisible()
+    assert panel.buttons["stop"].isVisible()
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
 
 
 def test_controller_status_explains_estop_and_disabled_state():

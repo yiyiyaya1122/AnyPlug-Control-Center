@@ -104,7 +104,9 @@ def test_pulsa_command_uses_cr_driver_and_controller_address():
     assert profile["configuration"]["address"] == "192.168.5.1"
     argv = command("arm_main", profile)
     assert argv[:4] == ("env", "IP_address=192.168.5.1", "DOBOT_TYPE=cr5", "ros2")
-    assert "dobot_bringup_v4" in argv and argv[-1] == "dobot_bringup_ros2.launch.py"
+    assert argv[-3:] == ("dobot_bringup_v4", "dobot_bringup_ros2.launch.py", "auto_enable:=false")
+    profile = validate("arm_main", "dobot_pulsa7", {"auto_enable": True})
+    assert command("arm_main", profile)[-1] == "auto_enable:=true"
     with pytest.raises(ValueError, match="IPv4"):
         validate("arm_main", "dobot_pulsa7", {"address": "enp5s0"})
     valid, still, previous = joint_hold((0.1,) * 6, (), 6, None)

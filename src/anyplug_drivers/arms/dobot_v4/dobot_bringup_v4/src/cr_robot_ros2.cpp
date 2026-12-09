@@ -294,15 +294,37 @@ kServiceEnableFTSensor = this->create_service<dobot_msgs_v4::srv::EnableFTSensor
 
 void CRRobotRos2::pubFeedBackInfo()
 {
-    std::shared_ptr<RealTimeData> realTimeData;
-
     // 设置发布频率为100Hz
     rclcpp::Rate rate(100);
 
     while (rclcpp::ok())
     {
-        realTimeData = commander_->getRealData();
+        const auto realTimeData = commander_->getRealData();
+        if (!realTimeData)
+        {
+            rate.sleep();
+            continue;
+        }
         nlohmann::json root;
+
+        if (realTimeData->len != sizeof(RealTimeData))
+        {
+            // Publish only the fields whose offsets are verified for the extended layout.
+            root["len"] = realTimeData->len;
+            root["robot_mode"] = realTimeData->robot_mode;
+            root["controller_timer"] = realTimeData->controller_timer;
+            root["test_value"] = realTimeData->test_value;
+            for (std::size_t i = 0; i < 6; ++i)
+            {
+                root["q_actual"].push_back(static_cast<double>(realTimeData->q_actual[i]));
+                root["tool_vector_actual"].push_back(static_cast<double>(realTimeData->tool_vector_actual[i]));
+            }
+            std_msgs::msg::String message;
+            message.data = root.dump();
+            kPublisherInfo->publish(message);
+            rate.sleep();
+            continue;
+        }
 
         root["len"] = realTimeData->len;
         root["digital_input_bits"] = realTimeData->digital_input_bits;
@@ -569,9 +591,43 @@ bool CRRobotRos2::isEnable() const
     return commander_->isEnable();
 }
 
+void CRRobotRos2::checkDashboard()
+{
+    commander_->checkDashboard();
+}
+
+void CRRobotRos2::enableOnStartup()
+{
+    const auto sample = feedback();
+    if (!sample || sample->robot_mode == 5)
+        return;
+    if (sample->robot_mode != 4)
+    {
+        RCLCPP_WARN(get_logger(), "Startup enable skipped: robot mode %llu",
+                    static_cast<unsigned long long>(sample->robot_mode));
+        return;
+    }
+
+    auto request = std::make_shared<dobot_msgs_v4::srv::EnableRobot::Request>();
+    auto response = std::make_shared<dobot_msgs_v4::srv::EnableRobot::Response>();
+    if (EnableRobot(request, response) && response->res == 0)
+    {
+        RCLCPP_INFO(get_logger(), "Controller accepted startup enable; waiting for enabled feedback");
+    }
+    else
+    {
+        RCLCPP_WARN(get_logger(), "Startup enable failed (code %d)", response->res);
+    }
+}
+
 bool CRRobotRos2::isConnected() const
 {
     return commander_->isConnected();
+}
+
+std::shared_ptr<const RealTimeData> CRRobotRos2::feedback() const
+{
+    return commander_->getRealData();
 }
 
 void CRRobotRos2::getToolVectorActual(double *val)

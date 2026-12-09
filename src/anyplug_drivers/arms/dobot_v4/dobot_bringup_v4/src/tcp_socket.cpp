@@ -35,8 +35,15 @@ void TcpClient::connect()
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port_);
 
-    if (::connect(fd_, (sockaddr *)&addr, sizeof(addr)) < 0)
-        throw TcpClientException(toString() + std::string(" connect : ") + strerror(errno));
+    // Linux applies SO_SNDTIMEO to both connect() and send().
+    const timeval send_timeout{1, 0};
+    if (::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &send_timeout, sizeof(send_timeout)) < 0 ||
+        ::connect(fd_, (sockaddr *)&addr, sizeof(addr)) < 0)
+    {
+        const std::string reason = strerror(errno);
+        close();
+        throw TcpClientException(toString() + " connect: " + reason);
+    }
     is_connected_ = true;
 
     RCLCPP_INFO(rclcpp::get_logger("TcpClient"), "connect successfully: %s", toString().c_str());
@@ -44,12 +51,7 @@ void TcpClient::connect()
 
 void TcpClient::disConnect()
 {
-    if (is_connected_)
-    {
-        is_connected_ = false;
-        ::close(fd_);
-        fd_ = -1;
-    }
+    close();
 }
 
 bool TcpClient::isConnect() const
@@ -66,10 +68,11 @@ void TcpClient::tcpSend(const void *buf, uint32_t len)
     while (len)
     {
         int err = (int)::send(fd_, tmp, len, MSG_NOSIGNAL);
-        if (err < 0)
+        if (err <= 0)
         {
+            const std::string reason = err == 0 ? "no bytes sent" : strerror(errno);
             disConnect();
-            throw TcpClientException(toString() + std::string(" ::send() ") + strerror(errno));
+            throw TcpClientException(toString() + " send: " + reason);
         }
         len -= err;
         tmp += err;
@@ -78,9 +81,20 @@ void TcpClient::tcpSend(const void *buf, uint32_t len)
 
 bool TcpClient::tcpRecv(void *buf, uint32_t len, uint32_t &has_read, uint32_t timeout)
 {
+    return receive(buf, len, has_read, timeout, true);
+}
+
+bool TcpClient::tcpRecvExact(void *buf, uint32_t len, uint32_t &has_read, uint32_t timeout)
+{
+    return receive(buf, len, has_read, timeout, false);
+}
+
+bool TcpClient::receive(void *buf, uint32_t len, uint32_t &has_read, uint32_t timeout, bool text_reply)
+{
     uint8_t *tmp = (uint8_t *)buf;
     fd_set read_fds;
-    timeval tv = {0, 0};
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
 
     has_read = 0;
     while (len > 0)
@@ -88,9 +102,13 @@ bool TcpClient::tcpRecv(void *buf, uint32_t len, uint32_t &has_read, uint32_t ti
         FD_ZERO(&read_fds);
         FD_SET(fd_, &read_fds);
 
-        tv.tv_sec = timeout / 1000;
-        tv.tv_usec = (timeout % 1000) * 1000;
+        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
+        if (remaining <= 0)
+            return false;
+        timeval tv{remaining / 1000000, remaining % 1000000};
         int err = ::select(fd_ + 1, &read_fds, nullptr, nullptr, &tv);
+        if (err < 0 && errno == EINTR)
+            continue;
         if (err < 0)
         {
             disConnect();
@@ -115,12 +133,9 @@ bool TcpClient::tcpRecv(void *buf, uint32_t len, uint32_t &has_read, uint32_t ti
 
         has_read += err;
         
-        for (int i = 0; i < err; ++i)
+        if (text_reply && std::memchr(tmp, ';', err) != nullptr)
         {
-            if (tmp[i] == ';')
-            {
-                return true;
-            }
+            return true;
         }
 
         len -= err;

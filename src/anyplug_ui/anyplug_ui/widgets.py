@@ -137,7 +137,8 @@ class Events(QWidget):
             self.view.scrollToBottom()
 
     def export(self):
-        path, _ = QFileDialog.getSaveFileName(self, "Export event log", "anyplug-events.csv", "CSV (*.csv)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export event log", "anyplug-events.csv", "CSV (*.csv)", options=QFileDialog.DontUseNativeDialog)
         if path:
             try:
                 with Path(path).open("w", newline="", encoding="utf-8") as file:

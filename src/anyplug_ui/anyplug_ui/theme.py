@@ -92,5 +92,39 @@ QProgressBar::chunk { background: #2387a0; border-radius: 3px; }
 QMenu { background: #1c2632; border: 1px solid #35495a; padding: 4px; }
 QMenu::item { padding: 5px 15px; }
 QMenu::item:selected { background: #2a4f64; }
-QToolTip { color: #e6edf3; background: #263644; border: 1px solid #3c5264; padding: 4px; }
+QToolTip { color: #f4f8fb; background: #263644; border: 1px solid #6aa0b8; padding: 6px; }
+QDialog, QMessageBox, QFileDialog {
+    background: #121a22; color: #f4f8fb;
+}
+QDialog QLabel, QMessageBox QLabel, QFileDialog QLabel {
+    color: #f4f8fb; background: transparent; font-size: 14px;
+}
+QMessageBox QLabel { min-width: 380px; }
+QDialogButtonBox QPushButton, QMessageBox QPushButton, QFileDialog QPushButton {
+    min-width: 92px; min-height: 32px; color: #f4f8fb; background: #243646;
+    border: 1px solid #6d90a8; padding: 6px 14px; font-weight: 700;
+}
+QDialogButtonBox QPushButton:hover, QMessageBox QPushButton:hover, QFileDialog QPushButton:hover {
+    background: #2f5166; border-color: #8fd0e2;
+}
+QSpinBox {
+    background: #1c2632; color: #f4f8fb; border: 1px solid #6d90a8; border-radius: 5px;
+    padding: 5px 9px; min-height: 28px;
+}
+QCheckBox { color: #f4f8fb; spacing: 8px; }
+QCheckBox::indicator {
+    width: 16px; height: 16px; border: 1px solid #9ec0d4; border-radius: 3px; background: #0e151c;
+}
+QCheckBox::indicator:checked { background: #1d7a8c; border-color: #9aeff8; }
+QTextEdit, QPlainTextEdit {
+    background: #0e151c; color: #f4f8fb; border: 1px solid #4d6b80;
+    selection-background-color: #1d6f84; selection-color: #ffffff;
+}
+QComboBox QAbstractItemView {
+    background: #121a22; color: #f4f8fb; border: 1px solid #6aa0b8; outline: 0; padding: 4px;
+    selection-background-color: #1d6f84; selection-color: #ffffff;
+}
+QComboBox QAbstractItemView::item { min-height: 28px; padding: 4px 8px; color: #f4f8fb; background: #121a22; }
+QComboBox QAbstractItemView::item:hover { background: #24485a; }
+QComboBox QAbstractItemView::item:selected { background: #1d6f84; color: #ffffff; }
 """

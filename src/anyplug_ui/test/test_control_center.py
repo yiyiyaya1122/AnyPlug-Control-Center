@@ -181,3 +181,19 @@ def test_scene_ignores_duplicate_stationary_feedback(system, app):
     scene.set_state(device, [.3, *samples[1:]], "MOCK")
     assert scene.frame_timer.isActive()
     assert scene.moving
+
+
+def test_robot_configure_lists_pulsa_and_dialog_text_is_light_on_dark(app):
+    from anyplug_ui.managed import ConfigurationDialog, model_catalog
+
+    models, notice = model_catalog({"models": {"flexiv_rizon4": {"kind": "arm", "label": "Flexiv Rizon 4", "fields": {}}}})
+    dialog = ConfigurationDialog(models, {"label": "Primary robot", "kind": "arm"}, notice=notice)
+    dialog.show()
+    app.processEvents()
+    labels = [dialog.model.itemText(i) for i in range(dialog.model.count())]
+    assert "DOBOT PULSA 7" in labels
+    assert "previous build" in notice
+    assert "background: #121a22" in QSS and "QMessageBox QLabel" in QSS
+    dialog.close()
+    dialog.deleteLater()
+    app.processEvents()

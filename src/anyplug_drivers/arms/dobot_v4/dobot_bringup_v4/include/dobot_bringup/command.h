@@ -16,6 +16,7 @@
 #include <memory>
 #include <thread>
 #include <mutex>
+#include <chrono>
 #include <algorithm>
 #include <regex>
 #include <assert.h>
@@ -125,14 +126,16 @@ protected:
     static constexpr double PI = 3.1415926;
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     double current_joint_[6];
     double tool_vector_[6];
     std::shared_ptr<RealTimeData> real_time_data_;
+    std::chrono::steady_clock::time_point last_feedback_;
     std::atomic<bool> is_running_;
     std::unique_ptr<std::thread> thread_;
     std::shared_ptr<TcpClient> real_time_tcp_;
     std::shared_ptr<TcpClient> dash_board_tcp_;
+    std::atomic<bool> dashboard_ready_{false};
 
 public:
     explicit CRCommanderRos2(const std::string &ip);
@@ -142,19 +145,17 @@ public:
     void getToolVectorActual(double *val);
     void recvTask();
     void init();
+    void checkDashboard();
     bool callRosService(const std::string cmd, int32_t &err_id);
     bool callRosService_f(const std::string cmd, int32_t &err_id,std::string &mode_id);
-    bool callRosService(const std::string cmd, int32_t &err_id, std::vector<std::string> &result_);
     bool isEnable() const;
     bool isConnected() const;
     uint16_t getRobotMode() const;
-    std::shared_ptr<RealTimeData> getRealData() const;
+    std::shared_ptr<const RealTimeData> getRealData() const;
 
 private:
-    static void doTcpCmd(std::shared_ptr<TcpClient> &tcp, const char *cmd, int32_t &err_id,
-                         std::vector<std::string> &result);
-    static void doTcpCmd_f(std::shared_ptr<TcpClient> &tcp, const char *cmd, int32_t &err_id,std::string &mode_id,
-                         std::vector<std::string> &result);
+    void exchangeDashboard(const std::string &cmd, int32_t &err_id, std::string &result);
+    void disconnectDashboard();
     static inline double rad2Deg(double rad)
     {
         return rad * 180.0 / PI;

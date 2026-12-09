@@ -1,4 +1,7 @@
 from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument
+from launch.substitutions import LaunchConfiguration
+from launch_ros.parameter_descriptions import ParameterValue
 import launch_ros.actions
 import json
 import os
@@ -42,12 +45,15 @@ dobot_ros2_params = [
     {"trajectory_duration": trajectory_duration},
     {"robot_node_name": robot_node_name},
     {"robot_number": robot_number},
+    {"auto_enable": ParameterValue(LaunchConfiguration("auto_enable"), value_type=bool)},
 ]
 
 
 def generate_launch_description():
 
     return LaunchDescription([
+        DeclareLaunchArgument("auto_enable", default_value="false",
+                              description="Enable a disabled robot once during startup"),
         launch_ros.actions.Node(
             package='dobot_bringup_v4',
             executable='dobot_bringup_v4_node',

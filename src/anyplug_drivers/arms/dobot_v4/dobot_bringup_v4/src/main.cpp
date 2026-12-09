@@ -3,8 +3,11 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/clock.hpp>
+#include <chrono>
+#include <cmath>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sensor_msgs/msg/joint_state.hpp>
@@ -39,55 +42,63 @@ int main(int argc, char *argv[])
   (void)ss; // 预留变量
 
   double rate_value = robot->declare_parameter<double>("JointStatePublishRate", 10.0);
+  bool enable_pending = robot->declare_parameter<bool>("auto_enable", false);
 
   robot->init();
+  // Commands and the dashboard timer share a single executor. Feedback publication
+  // has its own loop so a controller reply cannot hold it up.
+  using SteadyClock = std::chrono::steady_clock;
+  const auto startup_deadline = SteadyClock::now() + std::chrono::seconds(10);
+  auto dashboard_timer = robot->create_wall_timer(std::chrono::seconds(2),
+      [&robot, startup_deadline, &enable_pending]() {
+        robot->checkDashboard();
+        if (!enable_pending)
+          return;
+
+        if (SteadyClock::now() >= startup_deadline) {
+          enable_pending = false;
+          RCLCPP_WARN(robot->get_logger(), "Startup enable skipped: TCP control or live feedback unavailable during startup");
+          return;
+        }
+        const auto feedback = robot->feedback();
+        if (!feedback || !robot->isConnected())
+          return;
+
+        enable_pending = false;
+        robot->enableOnStartup();
+      });
+  std::thread services([&robot]() { rclcpp::spin(robot); });
 
   rclcpp::Rate rate(rate_value);
-  double position[6];
-  double last_valid_position[6] = {0};
-  bool has_valid_data = false;
+  const double radians_per_degree = std::acos(-1.0) / 180.0;
   while (rclcpp::ok())
   {
-    // 获取关节状态并发布消息
-    if (robot->isConnected()) {
-      robot->getJointState(position);
-      memcpy(last_valid_position, position, sizeof(position));
-      has_valid_data = true;
-    } else {
-      if (has_valid_data)
-        memcpy(position, last_valid_position, sizeof(position));
-      else
-        memset(position, 0, sizeof(position));
-    }
-    joint_state_msg.header.stamp = robot->get_clock()->now();
-    joint_state_msg.header.frame_id = "dummy_link";
-    for (uint32_t i = 0; i < 6; i++)
-    {
-      joint_state_msg.position[i] = position[i];
-    }
-    joint_state_pub->publish(joint_state_msg);
+    const auto feedback = robot->feedback();
+    if (feedback) {
+      joint_state_msg.header.stamp = robot->get_clock()->now();
+      joint_state_msg.header.frame_id = "dummy_link";
+      for (std::size_t i = 0; i < 6; ++i) {
+        joint_state_msg.position[i] = radians_per_degree * feedback->q_actual[i];
+      }
+      joint_state_pub->publish(joint_state_msg);
 
-    double val[6];
-    if (robot->isConnected()) {
-      robot->getToolVectorActual(val);
-      tool_vector_actual_msg.x = val[0];
-      tool_vector_actual_msg.y = val[1];
-      tool_vector_actual_msg.z = val[2];
-      tool_vector_actual_msg.rx = val[3];
-      tool_vector_actual_msg.ry = val[4];
-      tool_vector_actual_msg.rz = val[5];
+      tool_vector_actual_msg.x = feedback->tool_vector_actual[0];
+      tool_vector_actual_msg.y = feedback->tool_vector_actual[1];
+      tool_vector_actual_msg.z = feedback->tool_vector_actual[2];
+      tool_vector_actual_msg.rx = feedback->tool_vector_actual[3];
+      tool_vector_actual_msg.ry = feedback->tool_vector_actual[4];
+      tool_vector_actual_msg.rz = feedback->tool_vector_actual[5];
       tool_vector_pub->publish(tool_vector_actual_msg);
     }
 
-    // publish robot status
-    robot_status_msg.is_enable = robot->isEnable();
-    robot_status_msg.is_connected = robot->isConnected();
+    robot_status_msg.is_enable = feedback && feedback->robot_mode == 5;
+    robot_status_msg.is_connected = feedback && robot->isConnected();
     robot_status_pub->publish(robot_status_msg);
-    rclcpp::spin_some(robot);
     rate.sleep();
   }
 
   // 关闭 ROS 2 环境
   rclcpp::shutdown();
+  services.join();
   return 0;
 }

@@ -31,6 +31,7 @@ MODELS = {
     "dobot_pulsa7": {
         "kind": "arm", "label": "DOBOT PULSA 7", "fields": {
             "address": {"label": "Controller IP", "type": "string", "required": True, "default": "192.168.5.1"},
+            "auto_enable": {"label": "Enable robot on driver startup", "type": "bool", "default": False},
         },
     },
     "dahuan_rgi": {
@@ -134,7 +135,8 @@ def command(role, profile):
     model, config = profile["model"], profile["configuration"]
     if model == "dobot_pulsa7":
         return ("env", f"IP_address={config['address']}", "DOBOT_TYPE=cr5",
-                "ros2", "launch", "dobot_bringup_v4", "dobot_bringup_ros2.launch.py")
+                "ros2", "launch", "dobot_bringup_v4", "dobot_bringup_ros2.launch.py",
+                f"auto_enable:={str(config.get('auto_enable', False)).lower()}")
     if model == "flexiv_rizon4":
         return ("ros2", "launch", "flexiv_ros2_driver", "flexiv_driver.launch.py",
                 f"robot_sn:={config['serial']}", f"auto_enable:={str(config['auto_enable']).lower()}",
