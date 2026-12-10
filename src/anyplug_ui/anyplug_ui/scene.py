@@ -378,7 +378,10 @@ class RobotScene(QWidget):
         low_detail = self.fast or self.moving
         if low_detail in self.robot_cache:
             return self.robot_cache[low_detail]
-        frames = {"": np.eye(4)}
+        # The PULSA CAD base faces opposite the controller's user=0 frame.
+        # Rotate the rendered model about Z without altering reported joints or commands.
+        base = np.diag([-1., -1., 1., 1.]) if self.model == "dobot_pulsa7" else np.eye(4)
+        frames = {"": base}
         geometry = []
         def place(name):
             if name in frames:
@@ -452,9 +455,11 @@ class RobotScene(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         if "Axes" in self.layers:
             positions, _ = project(np.array([(0,0,0), (.25,0,0), (0,.25,0), (0,0,.25)]))
-            for point, color in zip(positions[1:], ("#ef7076", "#63ce9b", "#58aef4")):
+            for point, color, axis in zip(positions[1:], ("#ef7076", "#63ce9b", "#58aef4"), ("+X", "+Y", "+Z")):
                 painter.setPen(QPen(QColor(color), 2))
-                painter.drawLine(QPointF(*positions[0]), QPointF(*point))
+                tip = QPointF(*point)
+                painter.drawLine(QPointF(*positions[0]), tip)
+                painter.drawText(tip + QPointF(4, -4), axis)
         if self.station and "Target" in self.layers:
             pos, _ = project(np.array([(.875, (self.line_pos % 1.65)-.55, 1.225)]))
             center = QPointF(*pos[0])

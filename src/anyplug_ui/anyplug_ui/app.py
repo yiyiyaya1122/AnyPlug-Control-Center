@@ -206,7 +206,8 @@ class MainWindow(QMainWindow):
         self.stop.setToolTip("Send Mock software stop" if b.interactive else
                              "Request legacy robot stop" if legacy else "No stop endpoint in read-only mode")
         if legacy:
-            self.manual.setEnabled(b.controls and b.task_status == "idle")
+            self.manual.setEnabled(b.controls and b.task_status == "idle"
+                                   and not getattr(b, "waypoint_busy", lambda: False)())
             self.manual.blockSignals(True)
             self.manual.setChecked(b.manual)
             self.manual.blockSignals(False)

@@ -303,6 +303,7 @@ class LegacyArmPanel(QWidget):
         self.step.setSuffix(" mm")
         self.step.setToolTip("Distance of one base-frame MoveL")
         self.nudges = {}
+        self.nudge_titles = {}
 
         def nudge(axis, sign):
             def send(*_args, axis=axis, sign=sign):
@@ -315,10 +316,12 @@ class LegacyArmPanel(QWidget):
             ("z", 1, "Up +Z"), ("z", -1, "Down −Z"),
         ):
             button = action(title, nudge(axis, sign))
-            button.setToolTip("One click sends one base-frame MoveL. +X forward, +Y left, +Z up.")
+            button.setToolTip("One click sends one base-frame MoveL.")
             button.setEnabled(False)
             self.nudges[(axis, sign)] = button
-        layout.addWidget(label("Base step", "caption"))
+            self.nudge_titles[(axis, sign)] = title
+        self.step_label = label("Base step", "caption")
+        layout.addWidget(self.step_label)
         layout.addWidget(self.step)
         layout.addLayout(row(self.nudges[("x", 1)], self.nudges[("x", -1)]))
         layout.addLayout(row(self.nudges[("y", 1)], self.nudges[("y", -1)]))
@@ -381,9 +384,15 @@ class LegacyArmPanel(QWidget):
         for key, button in self.buttons.items():
             button.setEnabled(self.backend.ready(key))
         step_ready = self.backend.ready("delta")
-        for button in self.nudges.values():
-            button.setEnabled(step_ready)
         model = getattr(self.backend, "arm_model", lambda: "")()
+        pulsa = model == PULSA
+        self.step_label.setText("Dobot base step · user=0" if pulsa else "Base step")
+        for (axis, sign), button in self.nudges.items():
+            button.setEnabled(step_ready)
+            sign_label = "+" if sign > 0 else "−"
+            title = f"{sign_label}{axis.upper()}" if pulsa else self.nudge_titles[axis, sign]
+            if button.text() != title:
+                button.setText(title)
         for name, panel in self.model_panels.items():
             panel.setVisible(name == model)
         mode = self.backend.readbacks.get("mode")
@@ -720,9 +729,112 @@ class Conveyor(DevicePage):
         ])
 
 
+class WaypointPanel(QWidget):
+    def __init__(self, backend):
+        super().__init__()
+        self.backend = backend
+        self.catalog = ()
+        self.display_key = None
+        self.details_task = None
+        self.selector = QComboBox()
+        self.target = QComboBox()
+        self.description = label("", "muted", wrap=True)
+        self.speed = QSpinBox()
+        self.speed.setRange(1, 100)
+        self.speed.setValue(50)
+        self.speed.setSuffix(" %")
+        self.preview = table(("Step", "Configured v", "Command v", "State"))
+        self.info = label("", "muted", wrap=True)
+        self.run = action("Start task", lambda: self.start(0), "primary")
+        self.step = action("Run one point", lambda: self.start(self.target.currentData()))
+        self.cancel = action("Cancel task", backend.stop_waypoints, "stop")
+        controls = wrap(column(
+            label("Behavior tree", "caption"), self.selector, self.description,
+            wrap(row(label("Run speed multiplier", "caption"), self.speed, None)),
+            wrap(row(self.run, self.cancel, None)),
+            label("Single waypoint", "caption"), self.target, self.step, None,
+        ))
+        status = wrap(column(self.preview, self.info))
+        self.setLayout(column(split(Qt.Horizontal, panel("Task selection", controls),
+                                    panel("Execution", status), sizes=[320, 620])))
+        self.selector.currentIndexChanged.connect(self.refresh)
+        self.speed.valueChanged.connect(self.refresh)
+        backend.changed.connect(self.refresh)
+        self.refresh()
+
+    def selected(self):
+        selected_id = self.selector.currentData()
+        return next((task for task in self.catalog if task.id == selected_id), None)
+
+    def start(self, waypoint):
+        task = self.selected()
+        if task is None or waypoint is None:
+            return
+        destination = task.steps[waypoint - 1] if waypoint else task.title
+        if QMessageBox.question(
+            self, "Confirm PULSA 7 motion",
+            f"Run {destination}? Confirm the selected route from the current arm position is clear "
+            "and site personnel have authorized this motion.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes:
+            self.backend.start_waypoints(task.id, self.speed.value(), waypoint)
+
+    def refresh(self):
+        catalog = self.backend.waypoint_catalog()
+        if catalog != self.catalog:
+            previous = self.selector.currentData()
+            self.catalog = catalog
+            self.selector.blockSignals(True)
+            self.selector.clear()
+            for task in catalog:
+                self.selector.addItem(task.title, task.id)
+            index = self.selector.findData(previous)
+            if index >= 0:
+                self.selector.setCurrentIndex(index)
+            self.selector.blockSignals(False)
+        task = self.selected()
+        if task != self.details_task:
+            self.details_task = task
+            self.target.clear()
+            if task:
+                for index, name in enumerate(task.steps, 1):
+                    self.target.addItem(name, index)
+            self.description.setText(task.description if task else "Waiting for the task catalog")
+        busy = self.backend.waypoint_busy()
+        self.selector.setEnabled(not busy)
+        self.speed.setEnabled(not busy)
+        self.target.setEnabled(not busy)
+        ready = task is not None and self.backend.waypoint_ready()
+        self.run.setEnabled(ready)
+        self.step.setEnabled(ready)
+        self.cancel.setEnabled(self.backend.controls and busy)
+        multiplier = self.speed.value()
+        running_here = task is not None and task.id == self.backend.waypoint_task_id and busy
+        active_step = self.backend.waypoint_step if running_here else 0
+        key = (task, multiplier, active_step)
+        if key != self.display_key:
+            self.display_key = key
+            rows = [
+                (name, f"{base}%", f"{max(1, (base * multiplier + 50) // 100)}%",
+                 "Current" if index == active_step else "")
+                for index, (name, base) in enumerate(zip(task.steps, task.base_speeds), 1)
+            ] if task else []
+            fill_table(self.preview, rows)
+        detail = self.backend.waypoint_message if busy or self.backend.waypoint_task_id else ""
+        if ready and not detail:
+            detail = "Ready"
+        elif not busy and not ready and task:
+            detail += "\nSelect PULSA 7, confirm idle feedback and turn off Manual control."
+        self.info.setText(detail.strip())
+
+
 class Tasks(Page):
     def __init__(self, backend):
         super().__init__(backend, "Tasks", "Dynamic insertion workflow")
+        self.waypoints = WaypointPanel(backend) if getattr(backend, "managed", False) and hasattr(backend, "waypoint_ready") else None
+        if self.waypoints is not None:
+            self.put(self.waypoints)
+            return
         self.workflow = Workflow(backend)
         self.mode = label(backend.mode, "chip")
         self.status = label("Pending", "metric")

@@ -26,6 +26,7 @@ from .supervisor import Runtime, Supervisor
 STATUS = "/anyplug/device_manager/status"
 SERVICE = "/anyplug/device_manager/manage"
 TASK = "/task_action_server/_action/status"
+WAYPOINT_TASK = "/anyplug/waypoint_task/_action/status"
 ARM_JOINT = "/robot/feedback_arm_joint"
 DOBOT_JOINT = "/joint_states_robot"
 DOBOT_STATUS = "/dobot_msgs_v4/msg/RobotStatus"
@@ -68,11 +69,14 @@ class ManagerNode(Node):
         self.sources = {}
         self.external = {}
         self.task_idle = None
+        self.waypoint_idle = True
         self.control_worker = Runtime()
         self.graph_due = 0.
         self.status = self.create_publisher(String, STATUS, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_service(ManageDevice, SERVICE, self.manage)
         self.create_subscription(GoalStatusArray, TASK, self.task_feedback,
+                                 QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        self.create_subscription(GoalStatusArray, WAYPOINT_TASK, self.waypoint_feedback,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.watch_type("flexiv_ros2_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
         self.watch_type("dobot_msgs_v4/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
@@ -126,12 +130,16 @@ class ManagerNode(Node):
     def task_feedback(self, message):
         self.task_idle = all(goal.status in (4, 5, 6) for goal in message.status_list)
 
+    def waypoint_feedback(self, message):
+        self.waypoint_idle = all(goal.status in (4, 5, 6) for goal in message.status_list)
+
     def may_stop(self, role):
         if slot(role)[0] == "camera":
             return True
         item = self.stationary.get(role)
         idle = self.task_idle is True if self.count_publishers(TASK) else True
-        return bool(idle and item and monotonic() - item[0] < 1.5 and item[1])
+        waypoint_idle = self.waypoint_idle or not self.count_publishers(WAYPOINT_TASK)
+        return bool(idle and waypoint_idle and item and monotonic() - item[0] < 1.5 and item[1])
 
     def inspect_graph(self):
         graph = dict(self.get_topic_names_and_types())

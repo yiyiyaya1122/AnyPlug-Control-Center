@@ -1,5 +1,6 @@
 """Adapter to the installed AnyPlug ROS 2 stack. No vendor SDK is loaded."""
 from collections import deque
+from dataclasses import dataclass
 from math import degrees, isfinite, pi, sqrt
 import json
 from threading import Event, Thread
@@ -13,6 +14,9 @@ SITE_CAMERAS = ("cam_0", "cam_1", "cam_3", "cam_4", "camera_berxel")
 IMAGE = "sensor_msgs/msg/Image"
 COMPRESSED = "sensor_msgs/msg/CompressedImage"
 STATUS_TOPIC = "/task_action_server/_action/status"
+WAYPOINT_ACTION = "/anyplug/waypoint_task"
+WAYPOINT_STATUS = WAYPOINT_ACTION + "/_action/status"
+WAYPOINT_CATALOG = "/anyplug/waypoint_catalog"
 RGI_CMD = "/rgi_gripper_rot_driver/end_tool_dahuan_cmd"
 TERMINAL_GOALS = {4, 5, 6}
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
@@ -199,6 +203,15 @@ def allowed(key, controls, manual, task_status, readbacks):
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
 
 
+@dataclass(frozen=True)
+class WaypointTask:
+    id: str
+    title: str
+    description: str
+    steps: tuple
+    base_speeds: tuple
+
+
 class LegacyBackend(Backend):
     """One ROS worker, one selected camera subscription and bounded telemetry mailboxes."""
     legacy = True
@@ -220,6 +233,12 @@ class LegacyBackend(Backend):
         self.owner = "View only"
         self.manual = False
         self.task_status = "unknown"
+        self.waypoint_active = False
+        self.waypoint_request = deque(maxlen=1)
+        self.waypoint_cancel = Event()
+        self.waypoint_message = "Waiting for waypoint executor"
+        self.waypoint_step = 0
+        self.waypoint_task_id = None
         self.task_sample = None
         self.endpoints = set()
         self.pending = False
@@ -309,7 +328,7 @@ class LegacyBackend(Backend):
         task = new("task")
         if task:
             self.task_sample = self.task_status = task[1]
-        if self.task_status == "busy" and self.manual:
+        if (self.task_status == "busy" or self.waypoint_busy()) and self.manual:
             self.arm_manual(False)
 
         for name in ("joint", "tcp", "cabinet", "tool", "mode", "dobot_dashboard"):
@@ -451,8 +470,41 @@ class LegacyBackend(Backend):
         return ("Commands go to Pulsa7. Base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
                 "Commands go to the legacy ROS services. Review the event log for controller replies.")
 
+    def waypoint_busy(self):
+        external = self.incoming.get("waypoint_busy")
+        return self.waypoint_active or bool(external and external[1])
+
+    def waypoint_catalog(self):
+        item = self.incoming.get("waypoint_catalog")
+        return item[1] if item else ()
+
+    def waypoint_ready(self):
+        device = self.managed_device(ARM)
+        cabinet = self.readbacks.get("cabinet")
+        available = self.incoming.get("waypoint_available")
+        return bool(self.controls and self.managed and self.manager_connected() and device
+                    and device["state"] in ("Ready", "External") and self.arm_model() == PULSA
+                    and self.task_status == "idle" and not self.waypoint_busy()
+                    and not self.manual and not self.pending and available and available[1]
+                    and cabinet and monotonic() - cabinet[0] < 1.5 and cabinet[1] == (False, True))
+
+    def start_waypoints(self, task_id, speed, waypoint=0):
+        if not self.waypoint_ready() or not any(task.id == task_id for task in self.waypoint_catalog()):
+            return False
+        self.waypoint_active = True
+        self.waypoint_step = 0
+        self.waypoint_message = "Submitting waypoint run"
+        self.waypoint_task_id = task_id
+        self.waypoint_request.append((task_id, speed, waypoint))
+        self.changed.emit()
+        return True
+
+    def stop_waypoints(self):
+        if self.waypoint_busy():
+            self.waypoint_cancel.set()
+
     def arm_manual(self, enabled):
-        self.manual = bool(enabled and self.controls and self.task_status == "idle")
+        self.manual = bool(enabled and self.controls and self.task_status == "idle" and not self.waypoint_busy())
         if self.manual:
             self.pulsa_motion_error = ""
         self.owner = "Manual (legacy)" if self.manual else "View only"
@@ -464,7 +516,8 @@ class LegacyBackend(Backend):
         managed_ok = not self.managed or key in ("stop", "rgi_stop") or (
             self.manager_connected() and device is not None and device["state"] in ("Ready", "External")
         )
-        return managed_ok and key in self.endpoints and (key in ("stop", "rgi_stop") or not self.pending) and allowed(
+        return managed_ok and key in self.endpoints and (key in ("stop", "rgi_stop") or
+                (not self.pending and not self.waypoint_busy())) and allowed(
             key, self.controls, self.manual, self.task_status, self.readbacks
         )
 
@@ -481,6 +534,7 @@ class LegacyBackend(Backend):
             self.log("WARNING", "workcell", key, str(error))
             return False
         if key == "stop":
+            self.stop_waypoints()
             if self.command_mailbox:
                 self.command_mailbox.clear()
                 self.pending = False
@@ -496,6 +550,7 @@ class LegacyBackend(Backend):
         try:
             import rclpy
             from action_msgs.msg import GoalStatusArray
+            from action_msgs.srv import CancelGoal
             from rclpy.context import Context
             from rclpy.executors import SingleThreadedExecutor
             from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -566,7 +621,61 @@ class LegacyBackend(Backend):
                                          goal.status not in TERMINAL_GOALS for goal in m.status_list) else "idle"),
                                      QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
             manager_client = None
+            waypoint_client = None
+            waypoint_handle = None
             if self.managed:
+                from anyplug_interfaces.action import RunWaypoints
+                from anyplug_interfaces.msg import WaypointCatalog
+                from rclpy.action import ActionClient
+
+                waypoint_client = ActionClient(node, RunWaypoints, WAYPOINT_ACTION)
+                cancel_client = node.create_client(CancelGoal, WAYPOINT_ACTION + "/_action/cancel_goal")
+                node.create_subscription(
+                    GoalStatusArray, WAYPOINT_STATUS,
+                    lambda msg: record("waypoint_busy", any(
+                        entry.status not in TERMINAL_GOALS for entry in msg.status_list)),
+                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+                )
+
+                def receive_catalog(message):
+                    record("waypoint_catalog", tuple(
+                        WaypointTask(task.id, task.title, task.description, tuple(task.steps), tuple(task.base_speeds))
+                        for task in message.tasks
+                    ))
+
+                node.create_subscription(WaypointCatalog, WAYPOINT_CATALOG, receive_catalog,
+                                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+
+                def waypoint_finished(message):
+                    nonlocal waypoint_handle
+                    self.waypoint_message = message
+                    self.waypoint_active = False
+                    self.waypoint_cancel.clear()
+                    waypoint_handle = None
+
+                def waypoint_update(message):
+                    update = message.feedback
+                    self.waypoint_step = update.waypoint
+                    self.waypoint_message = f"{update.name} · {update.state}"
+
+                def waypoint_result(future):
+                    try:
+                        waypoint_finished(future.result().result.message)
+                    except Exception as error:
+                        waypoint_finished(str(error))
+
+                def waypoint_accepted(future):
+                    nonlocal waypoint_handle
+                    try:
+                        handle = future.result()
+                        if not handle.accepted:
+                            waypoint_finished("Run rejected. Check control mode and idle feedback.")
+                            return
+                        waypoint_handle = handle
+                        handle.get_result_async().add_done_callback(waypoint_result)
+                    except Exception as error:
+                        waypoint_finished(str(error))
+
                 from anyplug_interfaces.srv import ManageDevice
                 manager_client = node.create_client(ManageDevice, "/anyplug/device_manager/manage")
                 def receive_manager(message):
@@ -602,7 +711,36 @@ class LegacyBackend(Backend):
                             manager_client.call_async(request).add_done_callback(received)
                         else:
                             self.manager_results.append((sequence, role, op, False, "Device Manager service is unavailable"))
+                if waypoint_client is not None:
+                    try:
+                        task_id, speed, waypoint = self.waypoint_request.popleft()
+                    except IndexError:
+                        pass
+                    else:
+                        if waypoint_client.server_is_ready() and not self.manual and not self.pending:
+                            request = RunWaypoints.Goal(task_id=task_id, speed_percent=speed, waypoint=waypoint,
+                                                        single_step=bool(waypoint))
+                            waypoint_client.send_goal_async(
+                                request, feedback_callback=waypoint_update).add_done_callback(waypoint_accepted)
+                        else:
+                            waypoint_finished("Waypoint executor unavailable")
+                    active_status = self.incoming.get("waypoint_busy")
+                    if self.waypoint_cancel.is_set() and (waypoint_handle is not None or
+                                                         (active_status and active_status[1])):
+                        if cancel_client.service_is_ready():
+                            self.waypoint_cancel.clear()
+                            cancel_client.call_async(CancelGoal.Request())
                 if now >= graph_due:
+                    if waypoint_client is not None:
+                        executor_ready = waypoint_client.server_is_ready()
+                        record("waypoint_available", executor_ready)
+                        if not executor_ready and not node.count_publishers(WAYPOINT_CATALOG):
+                            record("waypoint_catalog", ())
+                        if not node.count_publishers(WAYPOINT_STATUS):
+                            record("waypoint_busy", False)
+                            if self.waypoint_active and not executor_ready:
+                                waypoint_finished("Waypoint executor disconnected. Verify arm state.")
+
                     profile = self.incoming.get("manager")
                     roles = tuple(d["id"] for d in profile[1].get("devices", []) if d["kind"] == "camera") if profile else SITE_CAMERAS
                     sources = camera_topics(dict(node.get_topic_names_and_types()), roles)
@@ -655,7 +793,7 @@ class LegacyBackend(Backend):
                         d["id"] == role and d["state"] in ("Ready", "External")
                         for d in item[1].get("devices", []))
                 )
-                if managed_ok and allowed(key, self.controls, self.manual, status, self.incoming):
+                if managed_ok and not self.waypoint_busy() and allowed(key, self.controls, self.manual, status, self.incoming):
                     self.request(node, clients, get_service, available, record, key, payload)
                 else:
                     record("result", (key, False, "Readiness changed before dispatch"))
