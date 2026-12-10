@@ -1,15 +1,17 @@
-from math import degrees
+from math import degrees, isfinite
 from pathlib import Path
 
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-    QLineEdit, QMenu, QMessageBox, QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QProgressBar, QScrollArea,
+    QSizePolicy, QSlider, QSpinBox, QSplitter,
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .backend import CAPTIONS, KINDS, STEPS, save_profile
-from .legacy import PULSA, base_step, joint_targets_deg, pulsa_joint_deltas
+from .legacy import PULSA, PULSA_MODES, base_step, joint_targets_deg, pulsa_joint_deltas
 from .scene import RobotScene
 from .theme import icon
 from .widgets import (
@@ -297,6 +299,13 @@ class LegacyArmPanel(QWidget):
         flexiv.addLayout(row(control("reset", "Reset pose"), control("zero", "Zero F/T")))
         self.flexiv_box = wrap(flexiv)
         layout = column()
+        self.maintenance_reply = label("", "muted", wrap=True)
+        self.pulsa_maintenance = wrap(column(
+            row(control("pulsa_enable", "Enable robot"), control("pulsa_clear", "Clear alarm")),
+            self.maintenance_reply, spacing=4,
+        ))
+        self.pulsa_maintenance.hide()
+        layout.addWidget(self.pulsa_maintenance)
         self.step = QSpinBox()
         self.step.setRange(1, 50)
         self.step.setValue(10)
@@ -386,6 +395,9 @@ class LegacyArmPanel(QWidget):
         step_ready = self.backend.ready("delta")
         model = getattr(self.backend, "arm_model", lambda: "")()
         pulsa = model == PULSA
+        self.pulsa_maintenance.setVisible(pulsa)
+        if pulsa:
+            self.maintenance_reply.setText(getattr(self.backend, "pulsa_maintenance_reply", ""))
         self.step_label.setText("Dobot base step · user=0" if pulsa else "Base step")
         for (axis, sign), button in self.nudges.items():
             button.setEnabled(step_ready)
@@ -395,20 +407,48 @@ class LegacyArmPanel(QWidget):
                 button.setText(title)
         for name, panel in self.model_panels.items():
             panel.setVisible(name == model)
-        mode = self.backend.readbacks.get("mode")
-        status = f"Reported mode: {mode[1]}\n" if mode else ""
+        if pulsa:
+            mode = getattr(self.backend, "pulsa_mode", lambda: None)()
+            status = f"Reported mode: {PULSA_MODES.get(mode, 'Unknown')} ({mode})\n" if mode is not None else ""
+        else:
+            mode = self.backend.readbacks.get("mode")
+            status = f"Reported mode: {mode[1]}\n" if mode else ""
         note = f"{self.joint_note}\n" if self.joint_note else ""
         self.info.setText(note + status + self.backend.arm_control_reason())
 
 
 class Robot(DevicePage):
     def __init__(self, backend, models):
-        super().__init__(backend, "Robot", "Joint feedback, kinematics and Mock manual control", "arm")
+        super().__init__(backend, "Robot", "Joint feedback, flange pose and manual control", "arm")
         self.scene = RobotScene(models)
-        self.joints = table(("Joint", "Position", "Velocity", "Torque"))
+        self.joints = table(("Joint", "rad", "deg", "rad/s", "N·m"))
+        header = self.joints.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        header.setStretchLastSection(True)
+        for index, width in enumerate((55, 66, 68, 61, 58)):
+            self.joints.setColumnWidth(index, width)
         self.joints.setMinimumHeight(230)
-        self.tcp = label("TCP  ·  N/A", "mono", wrap=True)
-        state = panel("Robot state", wrap(column(self.joints, self.tcp)))
+        self.tcp = label("TCP XYZ  ·  N/A", "mono", wrap=True)
+        self.flange_caption = label("Flange pose", "caption", wrap=True)
+        self.readback_fields = {}
+        self.copy_buttons = {}
+
+        def copy_row(key, caption):
+            field = QPlainTextEdit(readOnly=True, placeholderText="N/A")
+            field.setFont(QFont("DejaVu Sans Mono"))
+            field.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+            field.setFixedHeight(3 * field.fontMetrics().lineSpacing() + 8)
+            copy = action("Copy", lambda: QApplication.clipboard().setText(field.toPlainText()))
+            field.setAccessibleName(caption.text())
+            copy.setAccessibleName(f"Copy {caption.text()}")
+            self.readback_fields[key], self.copy_buttons[key] = field, copy
+            return column(caption, row(field, copy), spacing=3)
+
+        state = panel("Robot state", wrap(column(
+            self.joints, copy_row("rad", label("Joint angles · rad", "caption")),
+            copy_row("deg", label("Joint angles · deg", "caption")),
+            copy_row("flange", self.flange_caption), self.tcp, None,
+        )))
         self.mode = QComboBox()
         self.mode.addItems(["Joint", "Cartesian"])
         self.mode.currentTextChanged.connect(self.rebuild_jog)
@@ -426,9 +466,21 @@ class Robot(DevicePage):
                 backend.end_jog()
                 self.refresh()
         self.release_jog = on_release
-        self.put(split(Qt.Horizontal, state, panel("Robot model", self.scene, scene_tools(self.scene)),
-                       scroll(control), sizes=[285, 530, 265]))
+        state_scroll = scroll(state)
+        state_scroll.setMinimumWidth(345)
+        self.put(split(Qt.Horizontal, state_scroll, panel("Robot model", self.scene, scene_tools(self.scene)),
+                       scroll(control), sizes=[345, 470, 265]))
         self.wire()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.legacy_panel:
+            self.backend.robot_state_visible = True
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.legacy_panel:
+            self.backend.robot_state_visible = False
 
     def device_changed(self, *_):
         if self.backend.interactive:
@@ -466,20 +518,40 @@ class Robot(DevicePage):
         if not self.isVisible():
             return
         b, d = self.backend, self.device()
-        positions = b.joints.get(d.role) if d else None
+        positions = b.joints.get(d.role, ()) if d and b.available(d.role) else ()
+        valid = d and len(positions) == len(d.joint_names) and bool(positions) and all(map(isfinite, positions))
+        rad = tuple(f"{value:.6f}" for value in positions) if valid else ()
+        deg = tuple(f"{degrees(value):.4f}" for value in positions) if valid else ()
         if d:
-            velocities, efforts = b.joint_rates.get(d.role, ((), ()))
+            velocities, efforts = b.joint_rates.get(d.role, ((), ())) if valid else ((), ())
             fill_table(self.joints, [
-                (name, f"{degrees(positions[i]):.2f}°" if positions and i < len(positions) else "N/A",
-                 f"{velocities[i]:.3f} rad/s" if i < len(velocities) else "N/A",
-                 f"{efforts[i]:.2f} N·m" if i < len(efforts) else "N/A")
+                (name, f"{positions[i]:.4f}" if valid else "N/A",
+                 f"{degrees(positions[i]):.3f}" if valid else "N/A",
+                 f"{velocities[i]:.3f}" if i < len(velocities) else "N/A",
+                 f"{efforts[i]:.2f}" if i < len(efforts) else "N/A")
                 for i, name in enumerate(d.joint_names)])
 
         else:
             fill_table(self.joints, [])
-        tcp = b.tcp.get(d.role) if d else None
+        tcp = b.tcp.get(d.role) if valid else None
+        flange = b.flange.get(d.role) if valid else None
+        if b.interactive and tcp:
+            flange = ("Mock", "", tcp)
+        caption, pose = "Flange pose", ()
+        if flange and all(map(isfinite, flange[2])):
+            frame, rotation, values = flange
+            units = f"X,Y,Z m · {rotation}" if rotation else "X,Y,Z m"
+            caption = f"Flange pose · {frame} · {units}"
+            pose = tuple(f"{value:.6f}" for value in values)
+        self.flange_caption.setText(caption)
+        for key, values in (("rad", rad), ("deg", deg), ("flange", pose)):
+            field = self.readback_fields[key]
+            value = ", ".join(values)
+            if field.toPlainText() != value:
+                field.setPlainText(value)
+            self.copy_buttons[key].setEnabled(bool(value))
         self.tcp.setText("TCP XYZ  " + ("  ".join(f"{n*1000:.1f}" for n in tcp) + " mm" if tcp else "N/A"))
-        self.scene.set_state(d, positions, b.mode)
+        self.scene.set_state(d, positions if valid else None, b.mode)
         if self.legacy_panel:
             self.legacy_panel.refresh()
             return

@@ -81,6 +81,25 @@ def test_workcell_changes_joint_camera_tool_and_force_controls(system):
     assert "100%" in tool.value.text()
 
 
+def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
+    window, backend = system
+    window.navigate("Robot")
+    page = window.pages["Robot"]
+    for profile, count in (("mock_flexiv", 7), ("mock_dobot", 6)):
+        assert backend.apply(profile)
+        backend.joints["arm_main"] = [index / 10 for index in range(count)]
+        page.refresh()
+        assert page.joints.rowCount() == count
+        assert page.joints.item(1, 1).text() == "0.1000"
+        for key in ("rad", "deg", "flange"):
+            QTest.mouseClick(page.copy_buttons[key], Qt.LeftButton)
+            assert app.clipboard().text() == page.readback_fields[key].toPlainText()
+            assert len(app.clipboard().text().split(",")) == (3 if key == "flange" else count)
+    backend.inject("arm_main", "Offline")
+    assert not page.copy_buttons["rad"].isEnabled()
+    assert not page.copy_buttons["flange"].isEnabled()
+
+
 def test_hold_jog_releases_and_control_conflict_rejects(system):
     window, backend = system
     window.navigate("Robot")

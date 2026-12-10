@@ -1,3 +1,4 @@
+import json
 import os
 from collections import defaultdict
 from time import monotonic
@@ -83,6 +84,7 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     flexiv = pytest.importorskip("flexiv_ros2_interfaces.msg")
     rgi = pytest.importorskip("rgi_gripper_interfaces.msg")
     services = pytest.importorskip("plug_interface.srv")
+    from geometry_msgs.msg import PoseStamped
     from sensor_msgs.msg import Image
     from std_msgs.msg import Int32MultiArray
     from rclpy.context import Context
@@ -112,6 +114,10 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     node.create_subscription(Int32MultiArray, "/rgi_gripper_rot_driver/end_tool_dahuan_cmd",
                              lambda msg: params["rgi_stop"].append(tuple(msg.data)), 1)
     joint = node.create_publisher(flexiv.FlexivJointState, "/robot/feedback_arm_joint", 5)
+    flange = node.create_publisher(PoseStamped, "/robot/feedback_arm_flange", 5)
+    pose = PoseStamped()
+    pose.header.frame_id = "world"
+    pose.pose.position.x, pose.pose.orientation.w = .32, 1.
     cabinet = node.create_publisher(flexiv.FlexivState, "/cabinet/io_stat", 5)
     tool = node.create_publisher(rgi.State, "/rgi_gripper_rot_driver/end_tool_dahuan_state_all", 5)
     rgb = node.create_publisher(Image, "/cam_0/color/image_rect_raw", 1)
@@ -121,6 +127,7 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         end = monotonic() + seconds
         while monotonic() < end and not predicate():
             joint.publish(flexiv.FlexivJointState(position=[0.1]*7))
+            flange.publish(pose)
             cabinet.publish(flexiv.FlexivState(is_enable=True, is_estop=False))
             tool.publish(rgi.State(ready=True, pos=300, rot_deg=90))
             rgb.publish(Image(height=1, width=1, step=3, encoding="rgb8", data=[4, 50, 100]))
@@ -130,6 +137,8 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
 
     try:
         wait(lambda: backend.task_status == "idle" and "joint" in backend.endpoints and "joint" in backend.readbacks)
+        wait(lambda: "arm_main" in backend.flange)
+        assert backend.flange["arm_main"] == ("world", "Qx,Qy,Qz,Qw", (.32, 0., 0., 0., 0., 0., 1.))
         assert not backend.execute("joint", "0,0,0,0,0,0,0")
         backend.arm_manual(True)
         wait(lambda: backend.ready("joint") and backend.ready("rgi"))
@@ -145,6 +154,92 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         assert params["rgi_stop"][0] == (-1, 1024)
         wait(lambda: backend.camera("cam_0", "RGB") is not None)
         assert ros_image(backend.camera("cam_0", "RGB"), "RGB").pixelColor(0, 0).green() == 50
+    finally:
+        backend.close()
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()
+        app.processEvents()
+
+
+def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    msgs = pytest.importorskip("dobot_msgs_v4.msg")
+    srv = pytest.importorskip("dobot_msgs_v4.srv")
+    pytest.importorskip("anyplug_interfaces.action")
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from sensor_msgs.msg import JointState
+    from std_msgs.msg import String
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(190 + os.getpid() % 28))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    context = Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node("anyplug_fake_pulsa", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    mode, calls = 9, []
+    prefix = "/dobot_bringup_ros2"
+    feed = node.create_publisher(String, prefix + "/msg/FeedInfo", 1)
+    status = node.create_publisher(msgs.RobotStatus, "/dobot_msgs_v4/msg/RobotStatus", 1)
+    joints = node.create_publisher(JointState, "/joint_states_robot", 1)
+    manager = node.create_publisher(String, "/anyplug/device_manager/status",
+                                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    snapshot = {"devices": [{"id": "arm_main", "kind": "arm", "state": "Ready",
+                              "active": {"model": "dobot_pulsa7"}}]}
+
+    def clear(_request, response):
+        nonlocal mode
+        calls.append("clear")
+        mode = 4
+        return response
+
+    def enable(_request, response):
+        nonlocal mode
+        calls.append("enable")
+        mode = 5
+        return response
+
+    def get_pose(request, response):
+        calls.append((request.user, request.tool))
+        response.robot_return = "{320.0,12.0,425.0,180.0,0.0,90.0}"
+        return response
+
+    node.create_service(srv.ClearError, prefix + "/srv/ClearError", clear)
+    node.create_service(srv.EnableRobot, prefix + "/srv/EnableRobot", enable)
+    node.create_service(srv.GetPose, prefix + "/srv/GetPose", get_pose)
+    backend = LegacyBackend(controls=True, managed=True)
+    backend.robot_state_visible = True
+
+    def wait(predicate):
+        end = monotonic() + 10.
+        while monotonic() < end and not predicate():
+            manager.publish(String(data=json.dumps(snapshot)))
+            feed.publish(String(data=json.dumps({"robot_mode": mode})))
+            status.publish(msgs.RobotStatus(is_connected=True, is_enable=mode == 5))
+            joints.publish(JointState(position=[.1]*6))
+            executor.spin_once(timeout_sec=.012)
+            QTest.qWait(20)
+        assert predicate(), list(backend.events)
+
+    try:
+        wait(lambda: backend.pulsa_mode() == 9 and "pulsa_clear" in backend.endpoints)
+        assert not backend.ready("pulsa_clear")
+        backend.arm_manual(True)
+        wait(lambda: backend.ready("pulsa_clear"))
+        assert not backend.ready("pulsa_enable")
+        assert backend.execute("pulsa_clear")
+        wait(lambda: backend.ready("pulsa_enable"))
+        assert not backend.ready("pulsa_clear")
+        assert backend.execute("pulsa_enable")
+        wait(lambda: backend.pulsa_mode() == 5 and not backend.pending and "arm_main" in backend.flange)
+        assert [call for call in calls if isinstance(call, str)] == ["clear", "enable"]
+        assert (0, 0) in calls
+        assert backend.flange["arm_main"] == ("Dobot user 0", "Rx,Ry,Rz °", (.32, .012, .425, 180., 0., 90.))
+        assert "Accepted" in backend.pulsa_maintenance_reply
     finally:
         backend.close()
         executor.shutdown()

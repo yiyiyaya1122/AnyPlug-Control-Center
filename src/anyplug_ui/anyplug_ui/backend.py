@@ -149,6 +149,7 @@ class Backend(QObject):
         self.line_speed = .25
         self.line_pos = 0.
         self.joints, self.tcp, self.tool_position = {}, {}, {}
+        self.flange = {}
         self.force_history = {}
         self.health = {}
         self.filter_fault = False

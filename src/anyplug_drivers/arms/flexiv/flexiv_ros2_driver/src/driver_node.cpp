@@ -292,6 +292,8 @@ public:
             "/robot/feedback_arm_joint", 10);
     tcp_pub_ = create_publisher<flexiv_ros2_interfaces::msg::FlexivTcpState>(
         "/robot/feedback_arm_tcp", 10);
+    flange_pub_ = create_publisher<geometry_msgs::msg::PoseStamped>(
+        "/robot/feedback_arm_flange", 10);
     mode_pub_ = create_publisher<std_msgs::msg::String>(
         "/robot/status_mode", 10);
 
@@ -771,6 +773,12 @@ private:
       tcp_msg.wrench_world = states.ext_wrench_in_world;
       tcp_msg.wrench_tcp = states.ext_wrench_in_tcp;
       tcp_pub_->publish(tcp_msg);
+
+      geometry_msgs::msg::PoseStamped flange_msg;
+      flange_msg.header.stamp = joint_msg.header.stamp;
+      flange_msg.header.frame_id = "world";
+      flange_msg.pose = poseFromTcp(states.flange_pose);
+      flange_pub_->publish(flange_msg);
 
       checkWorkspaceGuard(states);
     }
@@ -3564,6 +3572,7 @@ private:
       joint_pub_;
   rclcpp::Publisher<flexiv_ros2_interfaces::msg::FlexivTcpState>::SharedPtr
       tcp_pub_;
+  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr flange_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_pub_;
   rclcpp::Publisher<flexiv_ros2_interfaces::msg::FlexivState>::SharedPtr rob_io_state_pub_;
   rclcpp::Service<flexiv_ros2_interfaces::srv::SetOutput>::SharedPtr set_output_srv_;
