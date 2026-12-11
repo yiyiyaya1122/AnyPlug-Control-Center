@@ -86,7 +86,7 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     services = pytest.importorskip("plug_interface.srv")
     from geometry_msgs.msg import PoseStamped
     from sensor_msgs.msg import Image
-    from std_msgs.msg import Int32MultiArray
+    from std_msgs.msg import Int32MultiArray, String
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
 
@@ -118,6 +118,10 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     pose = PoseStamped()
     pose.header.frame_id = "world"
     pose.pose.position.x, pose.pose.orientation.w = .32, 1.
+    tcp = node.create_publisher(flexiv.FlexivTcpState, "/robot/feedback_arm_tcp", 5)
+    modes = node.create_publisher(String, "/robot/status_mode", 5)
+    reported_mode = "joint_impedance_tracking"
+    wrench = (-1.75, -.127, -.249, -.131, .765, .038)
     cabinet = node.create_publisher(flexiv.FlexivState, "/cabinet/io_stat", 5)
     tool = node.create_publisher(rgi.State, "/rgi_gripper_rot_driver/end_tool_dahuan_state_all", 5)
     rgb = node.create_publisher(Image, "/cam_0/color/image_rect_raw", 1)
@@ -128,6 +132,8 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         while monotonic() < end and not predicate():
             joint.publish(flexiv.FlexivJointState(position=[0.1]*7))
             flange.publish(pose)
+            tcp.publish(flexiv.FlexivTcpState(wrench_tcp=wrench))
+            modes.publish(String(data=reported_mode))
             cabinet.publish(flexiv.FlexivState(is_enable=True, is_estop=False))
             tool.publish(rgi.State(ready=True, pos=300, rot_deg=90))
             rgb.publish(Image(height=1, width=1, step=3, encoding="rgb8", data=[4, 50, 100]))
@@ -139,6 +145,13 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         wait(lambda: backend.task_status == "idle" and "joint" in backend.endpoints and "joint" in backend.readbacks)
         wait(lambda: "arm_main" in backend.flange)
         assert backend.flange["arm_main"] == ("world", "Qx,Qy,Qz,Qw", (.32, 0., 0., 0., 0., 0., 1.))
+        for reported_mode, expected in (("joint_impedance_tracking", "joint_tracking"),
+                                        ("cartesian_tracking", "cartesian_tracking"), ("free_drive", "free_drive")):
+            wait(lambda: backend.arm_readback("arm_main").mode == expected)
+        arm_state = backend.arm_readback("arm_main")
+        assert arm_state.native_mode == "free_drive"
+        assert arm_state.status == "enabled"
+        assert arm_state.wrench == wrench
         assert not backend.execute("joint", "0,0,0,0,0,0,0")
         backend.arm_manual(True)
         wait(lambda: backend.ready("joint") and backend.ready("rgi"))
@@ -182,6 +195,7 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
     executor = SingleThreadedExecutor(context=context)
     executor.add_node(node)
     mode, calls = 9, []
+    wrench_feed = {}
     prefix = "/dobot_bringup_ros2"
     feed = node.create_publisher(String, prefix + "/msg/FeedInfo", 1)
     status = node.create_publisher(msgs.RobotStatus, "/dobot_msgs_v4/msg/RobotStatus", 1)
@@ -218,7 +232,7 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         end = monotonic() + 10.
         while monotonic() < end and not predicate():
             manager.publish(String(data=json.dumps(snapshot)))
-            feed.publish(String(data=json.dumps({"robot_mode": mode})))
+            feed.publish(String(data=json.dumps({"robot_mode": mode, **wrench_feed})))
             status.publish(msgs.RobotStatus(is_connected=True, is_enable=mode == 5))
             joints.publish(JointState(position=[.1]*6))
             executor.spin_once(timeout_sec=.012)
@@ -240,6 +254,16 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         assert (0, 0) in calls
         assert backend.flange["arm_main"] == ("Dobot user 0", "Rx,Ry,Rz °", (.32, .012, .425, 180., 0., 90.))
         assert "Accepted" in backend.pulsa_maintenance_reply
+        assert backend.arm_readback("arm_main").status == "enabled_idle"
+        mode = 7
+        wait(lambda: backend.arm_readback("arm_main").status == "running")
+        running = backend.arm_readback("arm_main")
+        assert running.mode == "unreported" and running.native_mode == "RobotMode 7" and not running.wrench
+        wrench_feed = {"TCP_force": [1., 2., 3., 4., 5., 6.]}
+        wait(lambda: backend.arm_readback("arm_main").wrench == (1., 2., 3., 4., 5., 6.))
+        assert backend.arm_readback("arm_main").wrench_source == "Joint-current estimate"
+        wrench_feed = {}
+        wait(lambda: not backend.arm_readback("arm_main").wrench)
     finally:
         backend.close()
         executor.shutdown()
@@ -403,6 +427,50 @@ def test_motion_panel_shows_only_the_configured_arm_model():
     assert panel.buttons["stop"].isVisible()
     panel.close()
     panel.deleteLater()
+    app.processEvents()
+
+
+def test_offline_stop_requires_confirmation_but_configuration_stays_available(monkeypatch):
+    from PyQt5.QtCore import QObject, pyqtSignal
+    from PyQt5.QtWidgets import QComboBox, QMessageBox
+    from anyplug_ui.managed import ManagedDevicePanel
+
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Backend(QObject):
+        manager_reply = pyqtSignal(str, str, bool, str)
+        changed = pyqtSignal()
+        manager_busy = False
+        manager_snapshot = {"models": {"flexiv_rizon4": {"label": "Flexiv Rizon 4"}}}
+
+        def manager_connected(self):
+            return True
+
+        def managed_device(self, role):
+            return {"id": role, "kind": "arm", "state": "Fault", "managed": True,
+                    "active": {"model": "dobot_pulsa7"}, "saved": {"model": "flexiv_rizon4"},
+                    "detail": "Device feedback expired", "age_ms": 4000, "stop_requires_confirmation": True}
+
+        def request_manager(self, role, operation):
+            calls.append((role, operation))
+
+    selector = QComboBox()
+    selector.addItem("Robot", "arm_main")
+    panel = ManagedDevicePanel(Backend(), selector)
+    panel.show()
+    panel.refresh()
+    assert panel.buttons["save"].isEnabled()
+    assert panel.buttons["stop"].isEnabled()
+    assert not panel.buttons["restart"].isEnabled()
+    assert "Next start: Flexiv Rizon 4" in panel.detail.text()
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.No)
+    panel.buttons["stop"].click()
+    assert not calls
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    panel.buttons["stop"].click()
+    assert calls == [("arm_main", "stop_disconnected")]
+    panel.close()
     app.processEvents()
 
 

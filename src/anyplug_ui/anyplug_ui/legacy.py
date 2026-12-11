@@ -8,7 +8,7 @@ from time import monotonic
 
 from PyQt5.QtCore import QTimer, pyqtSignal
 
-from .backend import Backend, Device, Workcell, device
+from .backend import ArmReadback, Backend, Device, Workcell, device
 
 SITE_CAMERAS = ("cam_0", "cam_1", "cam_3", "cam_4", "camera_berxel")
 IMAGE = "sensor_msgs/msg/Image"
@@ -51,6 +51,12 @@ PULSA_MAINTENANCE = {"pulsa_enable": ("Enable robot", 4), "pulsa_clear": ("Clear
 PULSA_MODES = {1: "Initializing", 2: "Brake open", 3: "Powered off", 4: "Disabled",
                5: "Enabled · idle", 6: "Free drive", 7: "Running", 8: "Jogging",
                9: "Alarm", 10: "Paused", 11: "Collision"}
+PULSA_STATUS = {1: "initializing", 2: "brakes_open", 3: "powered_off", 4: "disabled",
+                5: "enabled_idle", 6: "manual", 7: "running", 8: "jogging",
+                9: "alarm", 10: "paused", 11: "collision"}
+FLEXIV_MODES = {"cartesian_tracking": "cartesian_tracking", "joint_impedance_tracking": "joint_tracking",
+                "free_drive": "free_drive", "plan_execution": "plan_execution",
+                "primitive_execution": "primitive_execution", "force_hybrid": "force_control"}
 PULSA_POSE_SERVICE = ("/dobot_bringup_ros2/srv/GetPose", "dobot_msgs_v4/srv/GetPose")
 PULSA_LIMITS_DEG = ((-180., 180.), (-165., 165.), (-160., 160.), (-200., 200.), (-360., 360.), (-360., 360.))
 
@@ -133,6 +139,13 @@ def parse_pulsa_pose(reply):
 def fresh(readbacks, name, now, lifetime=1.5):
     item = readbacks.get(name)
     return item[1] if item and now - item[0] < lifetime else None
+
+
+def wrench_values(values):
+    if isinstance(values, (tuple, list)) and len(values) == 6 and all(
+            isinstance(value, (int, float)) and isfinite(value) for value in values):
+        return tuple(values)
+    return ()
 
 
 def camera_topics(graph, roles=SITE_CAMERAS):
@@ -368,6 +381,7 @@ class LegacyBackend(Backend):
             self.arm_manual(False)
 
         for name in ("joint", "tcp", "cabinet", "tool", "mode", "dobot_dashboard", "dobot_mode",
+                     "flexiv_wrench", "dobot_wrench", "flexiv_cabinet",
                      "flexiv_flange", "pulsa_feedback_flange", "pulsa_queried_flange"):
             value = new(name)
             if value:
@@ -528,6 +542,36 @@ class LegacyBackend(Backend):
     def pulsa_mode(self):
         return fresh(self.readbacks, "dobot_mode", monotonic())
 
+    def arm_readback(self, role):
+        if role != ARM:
+            return super().arm_readback(role)
+        now = monotonic()
+        if self.arm_model() == PULSA:
+            if not self.available(role):
+                return super().arm_readback(role)
+            raw = fresh(self.readbacks, "dobot_mode", now)
+            wrench = fresh(self.readbacks, "dobot_wrench", now) or ()
+            # RobotMode reports execution state but does not identify a joint or Cartesian jog.
+            return ArmReadback("free_drive" if raw == 6 else "unreported",
+                               PULSA_STATUS.get(raw, "unavailable"),
+                               f"RobotMode {raw}" if raw is not None else "", wrench,
+                               "Joint-current estimate")
+
+        raw = (fresh(self.readbacks, "mode", now) or "").strip()
+        cabinet = fresh(self.readbacks, "flexiv_cabinet", now)
+        emergency_stop = raw.lower() == "estop" or (cabinet and cabinet[0])
+        if not self.available(role):
+            return ArmReadback(status="estop", native_mode=raw) if emergency_stop else super().arm_readback(role)
+        status = "unavailable"
+        if emergency_stop:
+            status = "estop"
+        elif raw.lower() == "stopped":
+            status = "stopped"
+        elif cabinet is not None:
+            status = "enabled" if cabinet[1] else "disabled"
+        wrench = fresh(self.readbacks, "flexiv_wrench", now) or ()
+        return ArmReadback(FLEXIV_MODES.get(raw.lower(), "unreported"), status, raw, wrench, "Controller feedback")
+
     def waypoint_busy(self):
         external = self.incoming.get("waypoint_busy")
         return self.waypoint_active or bool(external and external[1])
@@ -647,14 +691,24 @@ class LegacyBackend(Backend):
             def flexiv_only(value):
                 return None if self._ros_arm_model() == PULSA else value
 
+            def flexiv_tcp(message):
+                if self._ros_arm_model() == PULSA:
+                    return None
+                record("flexiv_wrench", wrench_values(tuple(getattr(message, "wrench_tcp", ()))))
+                return pose_values(message.pose)
+
+            def flexiv_cabinet(message):
+                state = flexiv_only((message.is_estop, message.is_enable))
+                if state is not None:
+                    record("flexiv_cabinet", state)
+                return state
+
             subscribe("joint", "flexiv_ros2_interfaces/msg/FlexivJointState", "/robot/feedback_arm_joint",
                       lambda m: flexiv_only((tuple(m.position), tuple(m.velocity), tuple(m.effort))))
-            subscribe("tcp", "flexiv_ros2_interfaces/msg/FlexivTcpState", "/robot/feedback_arm_tcp",
-                      lambda m: flexiv_only(pose_values(m.pose)))
+            subscribe("tcp", "flexiv_ros2_interfaces/msg/FlexivTcpState", "/robot/feedback_arm_tcp", flexiv_tcp)
             subscribe("flexiv_flange", "geometry_msgs/msg/PoseStamped", "/robot/feedback_arm_flange",
                       lambda m: flexiv_only((m.header.frame_id, pose_values(m.pose))))
-            subscribe("cabinet", "flexiv_ros2_interfaces/msg/FlexivState", "/cabinet/io_stat",
-                      lambda m: flexiv_only((m.is_estop, m.is_enable)))
+            subscribe("cabinet", "flexiv_ros2_interfaces/msg/FlexivState", "/cabinet/io_stat", flexiv_cabinet)
             def pulsa_only(kind, value):
                 if self._ros_arm_model() == PULSA:
                     record(kind, value)
@@ -687,6 +741,7 @@ class LegacyBackend(Backend):
                 try:
                     values = json.loads(msg.data)
                     record("dobot_mode", int(values["robot_mode"]))
+                    record("dobot_wrench", wrench_values(values.get("TCP_force")))
                     # The extended feedback layout omits the coordinate-system IDs.
                     default_frames = values.get("userCoordinate") == values.get("toolCoordinate") == 0
                     record("pulsa_feedback_flange", pulsa_pose(values["tool_vector_actual"]) if default_frames else None)

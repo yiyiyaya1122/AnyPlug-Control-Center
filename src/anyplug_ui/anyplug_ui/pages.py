@@ -2,16 +2,16 @@ from math import degrees, isfinite
 from pathlib import Path
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont, QTextOption
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-    QHeaderView, QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QProgressBar, QScrollArea,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
+    QLineEdit, QMenu, QMessageBox, QPushButton, QProgressBar, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QSplitter,
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .backend import CAPTIONS, KINDS, STEPS, save_profile
 from .legacy import PULSA, PULSA_MODES, base_step, joint_targets_deg, pulsa_joint_deltas
+from .robot_state import RobotStatePanel
 from .scene import RobotScene
 from .theme import icon
 from .widgets import (
@@ -421,34 +421,8 @@ class Robot(DevicePage):
     def __init__(self, backend, models):
         super().__init__(backend, "Robot", "Joint feedback, flange pose and manual control", "arm")
         self.scene = RobotScene(models)
-        self.joints = table(("Joint", "rad", "deg", "rad/s", "N·m"))
-        header = self.joints.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.Fixed)
-        header.setStretchLastSection(True)
-        for index, width in enumerate((55, 66, 68, 61, 58)):
-            self.joints.setColumnWidth(index, width)
-        self.joints.setMinimumHeight(230)
-        self.tcp = label("TCP XYZ  ·  N/A", "mono", wrap=True)
-        self.flange_caption = label("Flange pose", "caption", wrap=True)
-        self.readback_fields = {}
-        self.copy_buttons = {}
-
-        def copy_row(key, caption):
-            field = QPlainTextEdit(readOnly=True, placeholderText="N/A")
-            field.setFont(QFont("DejaVu Sans Mono"))
-            field.setWordWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
-            field.setFixedHeight(3 * field.fontMetrics().lineSpacing() + 8)
-            copy = action("Copy", lambda: QApplication.clipboard().setText(field.toPlainText()))
-            field.setAccessibleName(caption.text())
-            copy.setAccessibleName(f"Copy {caption.text()}")
-            self.readback_fields[key], self.copy_buttons[key] = field, copy
-            return column(caption, row(field, copy), spacing=3)
-
-        state = panel("Robot state", wrap(column(
-            self.joints, copy_row("rad", label("Joint angles · rad", "caption")),
-            copy_row("deg", label("Joint angles · deg", "caption")),
-            copy_row("flange", self.flange_caption), self.tcp, None,
-        )))
+        self.state_panel = RobotStatePanel(backend)
+        state = panel("Robot State", self.state_panel)
         self.mode = QComboBox()
         self.mode.addItems(["Joint", "Cartesian"])
         self.mode.currentTextChanged.connect(self.rebuild_jog)
@@ -520,37 +494,7 @@ class Robot(DevicePage):
         b, d = self.backend, self.device()
         positions = b.joints.get(d.role, ()) if d and b.available(d.role) else ()
         valid = d and len(positions) == len(d.joint_names) and bool(positions) and all(map(isfinite, positions))
-        rad = tuple(f"{value:.6f}" for value in positions) if valid else ()
-        deg = tuple(f"{degrees(value):.4f}" for value in positions) if valid else ()
-        if d:
-            velocities, efforts = b.joint_rates.get(d.role, ((), ())) if valid else ((), ())
-            fill_table(self.joints, [
-                (name, f"{positions[i]:.4f}" if valid else "N/A",
-                 f"{degrees(positions[i]):.3f}" if valid else "N/A",
-                 f"{velocities[i]:.3f}" if i < len(velocities) else "N/A",
-                 f"{efforts[i]:.2f}" if i < len(efforts) else "N/A")
-                for i, name in enumerate(d.joint_names)])
-
-        else:
-            fill_table(self.joints, [])
-        tcp = b.tcp.get(d.role) if valid else None
-        flange = b.flange.get(d.role) if valid else None
-        if b.interactive and tcp:
-            flange = ("Mock", "", tcp)
-        caption, pose = "Flange pose", ()
-        if flange and all(map(isfinite, flange[2])):
-            frame, rotation, values = flange
-            units = f"X,Y,Z m · {rotation}" if rotation else "X,Y,Z m"
-            caption = f"Flange pose · {frame} · {units}"
-            pose = tuple(f"{value:.6f}" for value in values)
-        self.flange_caption.setText(caption)
-        for key, values in (("rad", rad), ("deg", deg), ("flange", pose)):
-            field = self.readback_fields[key]
-            value = ", ".join(values)
-            if field.toPlainText() != value:
-                field.setPlainText(value)
-            self.copy_buttons[key].setEnabled(bool(value))
-        self.tcp.setText("TCP XYZ  " + ("  ".join(f"{n*1000:.1f}" for n in tcp) + " mm" if tcp else "N/A"))
+        self.state_panel.refresh(d.role if d else None, positions if valid else None)
         self.scene.set_state(d, positions if valid else None, b.mode)
         if self.legacy_panel:
             self.legacy_panel.refresh()
@@ -940,6 +884,12 @@ class Tasks(Page):
 class Calibration(Page):
     def __init__(self, backend):
         super().__init__(backend, "Calibration", "Mock collection workflow and calibration availability")
+        if getattr(backend, "legacy", False):
+            from .handeye import HandEyePanel
+
+            self.caption.setText("Calibrate a wrist-mounted or fixed ROS camera")
+            self.put(HandEyePanel(backend))
+            return
         self.samples = 0
         self.method = QComboBox()
         self.method.addItems(["Hand–eye", "TCP", "Camera intrinsics", "Force zero", "Conveyor frame"])

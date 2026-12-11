@@ -106,6 +106,7 @@ class ManagedDevicePanel(QWidget):
             button.clicked.connect(lambda _, operation=name: self.invoke(operation))
         self.buttons["start"].setObjectName("primary")
         self.buttons["stop"].setObjectName("stop")
+        self.buttons["save"].setToolTip("Choose and save the model and driver settings for this device.")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
@@ -127,17 +128,25 @@ class ManagedDevicePanel(QWidget):
         state = device["state"] if found else "Manager unavailable"
         set_chip(self.state, state, TONES.get(state, ""))
         running = bool(found and device["managed"])
+        disconnected = bool(found and device.get("stop_requires_confirmation"))
         transitional = state in ("Starting", "Stopping", "Restarting")
         for key, allowed in (
             ("save", found), ("start", found and not running and not transitional and state != "External"
              and bool(device["saved"])), ("stop", running and state != "Stopping"),
-            ("restart", running and not transitional), ("log", found),
+            ("restart", running and not transitional and not disconnected), ("log", found),
         ):
             self.buttons[key].setEnabled(allowed and not backend.manager_busy)
         if found:
             detail = device["detail"] or ""
-            if device["active"] and device["active"] != device["saved"]:
-                detail += " · Saved settings will take effect after restart."
+            if disconnected:
+                detail += " · Stop driver requires on-site confirmation. Configure can save the model for the next start."
+            elif running and state == "Fault" and device["kind"] == "arm" and "stop_requires_confirmation" not in device:
+                detail += " · The running Device Manager does not support stopping a disconnected arm."
+            saved = device["saved"]
+            if device["active"] and saved and device["active"] != saved:
+                models = backend.manager_snapshot.get("models", {})
+                model = saved["model"]
+                detail += f" · Next start: {models.get(model, {}).get('label', model)}."
             if device["age_ms"] is not None:
                 detail += f" · Feedback age {device['age_ms']} ms"
             self.detail.setText(detail)
@@ -154,6 +163,14 @@ class ManagedDevicePanel(QWidget):
             dialog = ConfigurationDialog(models, device, self, notice)
             if dialog.exec_() == QDialog.Accepted:
                 backend.request_manager(device["id"], operation, dialog.model.currentData(), dialog.configuration())
+        elif operation == "stop" and device.get("stop_requires_confirmation"):
+            if QMessageBox.question(
+                self, "Stop disconnected robot driver",
+                "Robot feedback is unavailable. Verify on site that the arm is stationary and the task is stopped. "
+                "This closes the driver process. Use the physical stop controls if motion needs to be stopped.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes:
+                backend.request_manager(device["id"], "stop_disconnected")
         elif operation in ("start", "restart") and device["kind"] in ("arm", "tool"):
             if QMessageBox.question(
                 self, "Start actuator driver",

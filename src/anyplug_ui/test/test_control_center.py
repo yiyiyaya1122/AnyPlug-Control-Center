@@ -57,7 +57,7 @@ def test_window_navigation_and_theme(app, system, size):
 def test_workcell_changes_joint_camera_tool_and_force_controls(system):
     window, backend = system
     window.navigate("Robot")
-    assert window.pages["Robot"].joints.rowCount() == 7
+    assert len(window.pages["Robot"].state_panel.readback_fields["rad"].text().split(",")) == 7
     window.navigate("Cameras")
     cameras = window.pages["Cameras"]
     assert cameras.selector.count() == 2
@@ -68,7 +68,7 @@ def test_workcell_changes_joint_camera_tool_and_force_controls(system):
     assert window.pages["Force / Torque"].selector.count() == 2
     assert backend.apply("mock_dobot")
     window.navigate("Robot")
-    assert window.pages["Robot"].joints.rowCount() == 6
+    assert len(window.pages["Robot"].state_panel.readback_fields["rad"].text().split(",")) == 6
     window.navigate("Cameras", "camera_wrist")
     assert not cameras.tabs.isTabEnabled(1)
     tool = window.pages["End effector"]
@@ -85,19 +85,32 @@ def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
     window, backend = system
     window.navigate("Robot")
     page = window.pages["Robot"]
+    panel = page.state_panel
     for profile, count in (("mock_flexiv", 7), ("mock_dobot", 6)):
         assert backend.apply(profile)
         backend.joints["arm_main"] = [index / 10 for index in range(count)]
         page.refresh()
-        assert page.joints.rowCount() == count
-        assert page.joints.item(1, 1).text() == "0.1000"
+        assert panel.readback_fields["rad"].text().split(",")[1] == "0.1"
         for key in ("rad", "deg", "flange"):
-            QTest.mouseClick(page.copy_buttons[key], Qt.LeftButton)
-            assert app.clipboard().text() == page.readback_fields[key].toPlainText()
+            QTest.mouseClick(panel.copy_buttons[key], Qt.LeftButton)
+            assert app.clipboard().text() == panel.readback_fields[key].text()
+            assert "\n" not in app.clipboard().text()
             assert len(app.clipboard().text().split(",")) == (3 if key == "flange" else count)
+        field = panel.readback_fields["rad"]
+        field.setFocus()
+        QTest.keyClick(field, Qt.Key_A, Qt.ControlModifier)
+        backend.joints["arm_main"][0] = -.12
+        page.refresh()
+        QTest.keyClick(field, Qt.Key_C, Qt.ControlModifier)
+        assert app.clipboard().text() == field.text()
+        backend.tick(.1)
+        assert all(value.text() != "—" for value in panel.wrench_values)
+        assert len({value.geometry().center().y() for value in panel.wrench_values}) == 1
     backend.inject("arm_main", "Offline")
-    assert not page.copy_buttons["rad"].isEnabled()
-    assert not page.copy_buttons["flange"].isEnabled()
+    assert panel.status.text() == "Disconnected"
+    assert not panel.copy_buttons["rad"].isEnabled()
+    assert not panel.copy_buttons["flange"].isEnabled()
+    assert all(value.text() == "—" for value in panel.wrench_values)
 
 
 def test_hold_jog_releases_and_control_conflict_rejects(system):

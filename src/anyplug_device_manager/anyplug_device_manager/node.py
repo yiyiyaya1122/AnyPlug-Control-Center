@@ -137,9 +137,12 @@ class ManagerNode(Node):
         if slot(role)[0] == "camera":
             return True
         item = self.stationary.get(role)
+        return bool(self.tasks_idle() and item and monotonic() - item[0] < 1.5 and item[1])
+
+    def tasks_idle(self):
         idle = self.task_idle is True if self.count_publishers(TASK) else True
         waypoint_idle = self.waypoint_idle or not self.count_publishers(WAYPOINT_TASK)
-        return bool(idle and waypoint_idle and item and monotonic() - item[0] < 1.5 and item[1])
+        return idle and waypoint_idle
 
     def inspect_graph(self):
         graph = dict(self.get_topic_names_and_types())
@@ -180,6 +183,9 @@ class ManagerNode(Node):
             self.control_worker.process = None
             self.control_worker.detail = f"Legacy control services exited with code {code}"
         payload = self.supervisor.snapshot()
+        for device in payload["devices"]:
+            role = device["id"]
+            device["stop_requires_confirmation"] = self.supervisor.disconnected_arm(role, self.feedback.get(role))
         payload["control"] = {"running": self.control_worker.process is not None, "message": self.control_worker.detail}
         self.status.publish(String(data=json.dumps(payload)))
 
@@ -230,6 +236,12 @@ class ManagerNode(Node):
                     message = self.supervisor.start(role, self.external.get(role, False))
                 elif operation in ("stop", "restart"):
                     message = self.supervisor.stop(role, restart=operation == "restart", allowed=self.may_stop(role))
+                elif operation == "stop_disconnected":
+                    if not self.supervisor.disconnected_arm(role, self.feedback.get(role)):
+                        raise ValueError("The managed arm is no longer in a disconnected fault. Check its current state.")
+                    if not self.tasks_idle():
+                        raise ValueError("Stop blocked: cancel the task and wait for its idle status.")
+                    message = self.supervisor.stop(role)
                 elif operation == "log":
                     message = self.supervisor.log_tail(role) or "No output in driver log yet"
                 else:

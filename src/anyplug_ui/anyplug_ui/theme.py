@@ -43,6 +43,16 @@ QFrame#top { border-bottom: 1px solid #293948; }
 QFrame#nav { border-right: 1px solid #293948; }
 QFrame#footer { border-top: 1px solid #293948; }
 QFrame#panel { background: #161e28; border: 1px solid #2b3947; border-radius: 7px; }
+QFrame#robotStateCard { background: #19232f; border: 1px solid #314151; border-radius: 6px; }
+QFrame#robotStateCard QLabel#chip[tone="blue"] { background: #223b52; color: #a4d8ff; }
+QLabel#robotNativeMode, QLabel#robotWrenchValue { font-family: "DejaVu Sans Mono"; font-size: 11px; }
+QLabel#robotNativeMode { color: #9aabbb; }
+QLineEdit#robotStateReadback {
+    font-family: "DejaVu Sans Mono"; font-size: 11px; padding: 4px 6px;
+    background: #111a23; selection-background-color: #1d6f84;
+}
+QPushButton#robotStateCopy { padding: 2px 6px; min-height: 16px; font-size: 11px; }
+QPushButton#robotStateCopy:enabled { color: #91e8f4; border-color: #2f6270; }
 QLabel#brand { font-size: 20px; font-weight: 700; }
 QLabel#caption { font-size: 11px; font-weight: 600; color: #8da3b7; }
 QLabel#heading { font-size: 26px; font-weight: 700; }

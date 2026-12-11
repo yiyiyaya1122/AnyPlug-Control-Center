@@ -97,6 +97,47 @@ def test_actuator_stop_guard(system):
         manager.stop("arm_main", allowed=False)
 
 
+def test_disconnected_arm_can_stop_after_confirmation_and_start_the_saved_model(system):
+    from types import SimpleNamespace
+
+    pytest.importorskip("rclpy")
+    pytest.importorskip("anyplug_interfaces.srv")
+    from anyplug_device_manager.node import ManagerNode
+
+    manager, clock = system
+    arm = "arm_main"
+    manager.save(arm, "dobot_pulsa7", {})
+    manager.start(arm, False)
+    state = manager.runtimes[arm]
+    last_sample = (clock[0], True, "Joint feedback")
+    manager.monitor(arm, True, last_sample)
+    node = SimpleNamespace(supervisor=manager, feedback={arm: last_sample},
+                           tasks_idle=lambda: False, may_stop=lambda role: False)
+
+    def request(operation):
+        return ManagerNode.manage(node, SimpleNamespace(device_id=arm, operation=operation), SimpleNamespace())
+
+    assert not request("stop_disconnected").accepted
+    clock[0] += 3
+    manager.monitor(arm, True, last_sample)
+    assert state.state == "Fault"
+    assert not request("stop").accepted
+    assert not request("restart").accepted
+    assert not request("stop_disconnected").accepted
+    node.tasks_idle = lambda: True
+    node.feedback[arm] = (clock[0], True, "Reconnected")
+    assert not request("stop_disconnected").accepted
+    node.feedback[arm] = last_sample
+    manager.save(arm, "flexiv_rizon4", {"serial": "Rizon4-123"})
+    assert state.active["model"] == "dobot_pulsa7"
+    assert request("stop_disconnected").accepted
+    wait_exit(state)
+    manager.monitor(arm, False, None)
+    assert state.state == "Stopped" and state.process is None
+    manager.start(arm, False)
+    assert state.active["model"] == "flexiv_rizon4"
+
+
 def test_pulsa_command_uses_cr_driver_and_controller_address():
     from anyplug_device_manager.registry import command, joint_hold, validate
 

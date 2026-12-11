@@ -12,6 +12,9 @@ from time import monotonic
 from .registry import MODELS, SLOTS, command, identity, slot, validate
 
 
+FEEDBACK_TIMEOUT = 2.5
+
+
 @dataclass
 class Runtime:
     state: str = "Stopped"
@@ -117,6 +120,11 @@ class Supervisor:
         self.request_stop(state, "Restart requested; waiting for old driver to exit" if restart else "Waiting for driver to exit")
         return state.detail
 
+    def disconnected_arm(self, role, feedback):
+        state = self.runtimes[role]
+        return (slot(role)[0] == "arm" and state.state == "Fault" and state.process is not None
+                and (feedback is None or self.clock() - feedback[0] >= FEEDBACK_TIMEOUT))
+
     def request_stop(self, state, detail):
         state.state, state.detail = "Stopping", detail
         state.deadline, state.signal_stage = self.clock() + 5., 0
@@ -172,7 +180,7 @@ class Supervisor:
             return
         if feedback and feedback[0] >= state.started:
             state.last_frame = feedback[0]
-            if feedback[1] and now - feedback[0] < 2.5:
+            if feedback[1] and now - feedback[0] < FEEDBACK_TIMEOUT:
                 state.ever_ready, state.state, state.detail = True, "Ready", feedback[2]
                 return
             if state.ever_ready:

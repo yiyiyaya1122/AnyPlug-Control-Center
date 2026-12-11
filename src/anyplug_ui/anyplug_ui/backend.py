@@ -47,6 +47,15 @@ class Workcell:
     simulated: bool = False
 
 
+@dataclass(frozen=True)
+class ArmReadback:
+    mode: str = "unreported"
+    status: str = "unavailable"
+    native_mode: str = ""
+    wrench: tuple = ()
+    wrench_source: str = ""
+
+
 def device(role, kind, model, vendor, *features, joints=(), source=""):
     return Device(role, kind, model, vendor, joint_names=tuple(joints),
                   capabilities=tuple((feature, "Supported") for feature in features),
@@ -167,6 +176,11 @@ class Backend(QObject):
     def available(self, role):
         return self.health.get(role) == "Online"
 
+    def arm_readback(self, role):
+        state = self.health.get(role)
+        status = {"Offline": "disconnected", "Stale": "disconnected", "Fault": "alarm"}.get(state, "unavailable")
+        return ArmReadback(status=status)
+
     def age(self):
         return monotonic() - self.last_rx if self.last_rx is not None else None
 
@@ -178,6 +192,15 @@ class MockBackend(Backend):
     def mode(self):
         return "MOCK · SIM FIXTURE" if self.profile.simulated else "MOCK"
     step_duration = .65
+
+    def arm_readback(self, role):
+        if not self.available(role):
+            return super().arm_readback(role)
+        active_jog = self.jogging if self.jogging and self.jogging[0] == role else None
+        mode = ("cartesian_jog" if active_jog[3] else "joint_jog") if active_jog else "unreported"
+        status = "jogging" if active_jog else {"Running": "running", "Paused": "paused"}.get(self.state, "simulated")
+        wrench = next((samples[-1][1] for samples in self.force_history.values() if samples), ())
+        return ArmReadback(mode, status, "Mock", wrench, "Simulated")
 
     def __init__(self, profile="mock_flexiv", interval=80):
         super().__init__()

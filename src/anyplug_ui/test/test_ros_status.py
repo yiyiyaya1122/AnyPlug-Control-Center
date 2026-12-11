@@ -56,15 +56,17 @@ def test_deployed_ros_inventory(monkeypatch):
     try:
         wait_for(lambda: backend.profile.id == "mock_flexiv")
         window.navigate("Robot")
-        assert window.pages["Robot"].joints.rowCount() == 7
-        assert window.pages["Robot"].joints.item(0, 1).text() == "N/A"
+        robot = window.pages["Robot"]
+        assert len(robot.device().joint_names) == 7
+        assert robot.state_panel.readback_fields["rad"].text() == ""
+        assert not robot.state_panel.copy_buttons["rad"].isEnabled()
         assert not window.stop.isEnabled()
         assert backend.health["arm_main"] == "Configured"
         stop_group(process)
         wait_for(lambda: backend.state == "Stale", seconds=5)
         process = launch("mock_dobot")
         wait_for(lambda: backend.profile.id == "mock_dobot")
-        assert window.pages["Robot"].joints.rowCount() == 6
+        assert len(robot.device().joint_names) == 6
         assert backend.health["arm_main"] == "Configured"
     finally:
         stop_group(process)
