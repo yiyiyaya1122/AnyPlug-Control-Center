@@ -9,6 +9,7 @@
   <exec_depend>ament_index_python</exec_depend>
   <exec_depend>anyplug_description</exec_depend>
   <exec_depend>anyplug_interfaces</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>
   <exec_depend>python3-pyqt5.qtsvg</exec_depend>

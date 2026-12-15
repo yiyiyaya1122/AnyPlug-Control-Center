@@ -12,5 +12,8 @@ setup(
     ],
     install_requires=["setuptools"],
     zip_safe=False,
-    entry_points={"console_scripts": ["control_center = anyplug_ui.app:main"]},
+    entry_points={"console_scripts": [
+        "control_center = anyplug_ui.app:main",
+        "handeye_calibration = anyplug_ui.calibration_server:main",
+    ]},
 )

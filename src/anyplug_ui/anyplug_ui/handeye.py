@@ -1,8 +1,9 @@
-"""Launch the site's ROS hand–eye calibration tool from the Control Center."""
+"""Run the built-in ROS hand–eye calibration session from the Control Center."""
 import json
 import os
 from pathlib import Path
 import re
+import sys
 
 from PyQt5.QtCore import QProcess, Qt, QTimer, QUrl
 from PyQt5.QtGui import QPixmap
@@ -19,8 +20,8 @@ class HandEyePanel(QWidget):
     def __init__(self, backend):
         super().__init__()
         self.backend = backend
-        self.launcher = Path(os.environ.get(
-            "ANYPLUG_HANDEYE_LAUNCHER", str(Path.home() / "projects/ruiw/d405_grasp/help/start_calibration.sh")))
+        launcher = os.environ.get("ANYPLUG_HANDEYE_LAUNCHER")
+        self.launcher = Path(launcher).expanduser() if launcher else None
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.MergedChannels)
         self.output = ""
@@ -36,11 +37,19 @@ class HandEyePanel(QWidget):
         self.process.errorOccurred.connect(self.process_error)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
 
+        self.arm = QComboBox()
+        self.arm.addItem("Active workcell arm", None)
+        self.arm.addItem("DOBOT PULSA 7", "dobot_pulsa7")
+        self.arm.addItem("Flexiv Rizon 4", "flexiv_rizon4")
+        self.arm.currentIndexChanged.connect(self.refresh)
+
         self.camera = QComboBox()
         self.camera.addItem("Manual ROS topics", "")
         self.camera.currentIndexChanged.connect(self.select_camera)
         self.image = QLineEdit(placeholderText="/camera/color/image_raw")
         self.info = QLineEdit(placeholderText="/camera/color/camera_info")
+        self.image.setText("/cam0/color/image_rect_raw")
+        self.info.setText("/cam0/color/camera_info")
         self.mode = QComboBox()
         self.mode.addItem("Eye in hand — camera on robot", "eye-in-hand")
         self.mode.addItem("Eye to hand — fixed camera", "eye-to-hand")
@@ -48,6 +57,7 @@ class HandEyePanel(QWidget):
         self.encoding.addItem("Select image geometry", None)
         self.encoding.addItem("Rectified (P, zero distortion)", "--image-rectified")
         self.encoding.addItem("Raw (K and D)", "--no-image-rectified")
+        self.encoding.setCurrentIndex(2)
         self.port = QSpinBox()
         self.port.setRange(1024, 65535)
         self.port.setValue(8050)
@@ -55,7 +65,7 @@ class HandEyePanel(QWidget):
         self.pattern = QComboBox()
         self.pattern.addItems(["asymmetric", "symmetric"])
         self.cols, self.rows = QSpinBox(), QSpinBox()
-        for field, initial in ((self.cols, 5), (self.rows, 4)):
+        for field, initial in ((self.cols, 4), (self.rows, 5)):
             field.setRange(2, 30)
             field.setValue(initial)
         self.spacing = QDoubleSpinBox()
@@ -66,7 +76,7 @@ class HandEyePanel(QWidget):
 
         self.fields = QWidget()
         form = QFormLayout(self.fields)
-        for title, widget in (("Camera", self.camera), ("Mounting", self.mode), ("RGB image topic", self.image),
+        for title, widget in (("Arm", self.arm), ("Camera", self.camera), ("Mounting", self.mode), ("RGB image topic", self.image),
                               ("CameraInfo topic", self.info), ("Image geometry", self.encoding), ("Grid type", self.pattern),
                               ("Board columns", self.cols), ("Board rows", self.rows),
                               ("Circle spacing", self.spacing), ("Local port", self.port)):
@@ -81,6 +91,7 @@ class HandEyePanel(QWidget):
         self.summary = label("", "muted", wrap=True)
         self.results = QPlainTextEdit(readOnly=True)
         self.samples = QPlainTextEdit(readOnly=True)
+        self.action_status = label("", "muted", wrap=True)
         tabs = QTabWidget()
         tabs.addTab(self.results, "Result")
         tabs.addTab(self.samples, "Samples")
@@ -91,7 +102,7 @@ class HandEyePanel(QWidget):
             button.clicked.connect(lambda _, name=endpoint: self.command(name))
             self.actions[endpoint] = button
         detail = QWidget()
-        detail.setLayout(column(self.summary, row(self.actions["detect"], self.actions["capture"]),
+        detail.setLayout(column(self.summary, self.action_status, row(self.actions["detect"], self.actions["capture"]),
                                 row(self.actions["delete_last"], self.actions["calibrate"], self.actions["save"]),
                                 tabs))
         self.session = QSplitter(Qt.Horizontal)
@@ -131,9 +142,13 @@ class HandEyePanel(QWidget):
             self.info.setText(topic.rsplit("/", 1)[0] + "/camera_info")
             self.encoding.setCurrentIndex(0)
 
+    def arm_model(self):
+        return self.arm.currentData() or self.backend.arm_model()
+
     def refresh(self):
         running = self.process.state() != QProcess.NotRunning
-        available = self.backend.arm_model() == "flexiv_rizon4" and self.launcher.is_file()
+        model = self.arm_model()
+        available = model in ("flexiv_rizon4", "dobot_pulsa7")
         self.start.setEnabled(not running and available)
         self.stop.setEnabled(running)
         self.fields.setVisible(not running)
@@ -147,11 +162,11 @@ class HandEyePanel(QWidget):
                                     ("save", count > 0)):
             self.actions[endpoint].setEnabled(bool(idle and permitted))
         if not running and not self.output:
-            message = "Use an active ROS RGB image and its matching CameraInfo. Sampling is manual."
-            if not self.launcher.is_file():
-                message = f"Calibration launcher missing: {self.launcher}"
+            message = "Use a ROS RGB image and its matching CameraInfo. Sampling is manual."
+            if model == "dobot_pulsa7":
+                message = "PULSA 7 calibration uses User 0 / Tool 0. Keep the arm still during each capture."
             elif not available:
-                message = "This calibration provider requires Flexiv TCP feedback."
+                message = "Select a Flexiv Rizon 4 or DOBOT PULSA 7 workcell."
             self.status.setText(message)
 
     def launch(self):
@@ -167,13 +182,18 @@ class HandEyePanel(QWidget):
             self.status.setText("Select raw or rectified to match the image publisher.")
             return
         self.output = ""
-        self.process.setWorkingDirectory(str(self.launcher.parent.parent))
-        self.process.start("bash", [str(self.launcher), "--no-open-browser", "--host", "127.0.0.1",
-                                   "--port", str(self.port.value()), "--calibration-mode", self.mode.currentData(),
-                                   "--color-topic", image, "--camera-info-topic", info, geometry, "--no-auto-calibrate",
-                                   "--grid-type", self.pattern.currentText(), "--pattern-cols", str(self.cols.value()),
-                                   "--pattern-rows", str(self.rows.value()),
-                                   "--circle-spacing", str(self.spacing.value() / 1000)])
+        self.action_status.clear()
+        model = self.arm_model()
+        args = ["--port", str(self.port.value()), "--calibration-mode", self.mode.currentData(),
+                "--color-topic", image, "--camera-info-topic", info, geometry,
+                "--grid-type", self.pattern.currentText(), "--pattern-cols", str(self.cols.value()),
+                "--pattern-rows", str(self.rows.value()), "--circle-spacing", str(self.spacing.value() / 1000)]
+        if model == "flexiv_rizon4" and self.launcher is not None and self.launcher.is_file():
+            self.process.setWorkingDirectory(str(self.launcher.parent.parent))
+            self.process.start("bash", [str(self.launcher), "--no-open-browser", "--host", "127.0.0.1",
+                                       "--no-auto-calibrate", *args])
+        else:
+            self.process.start(sys.executable, ["-m", "anyplug_ui.calibration_server", "--arm-model", model, *args])
         self.timer.start()
         self.status.setText(f"Starting calibration on port {self.port.value()}…")
         self.refresh()
@@ -192,7 +212,11 @@ class HandEyePanel(QWidget):
 
     def command(self, name):
         if self.actions[name].isEnabled():
-            reply = self.network.post(self.request(f"api/{name}", 90000), b"")
+            button = self.actions[name]
+            self.action_status.setText(f"{button.text()}…")
+            request = self.request(f"api/{name}", 90000)
+            request.setHeader(QNetworkRequest.ContentTypeHeader, "application/json")
+            reply = self.network.post(request, b"")
             self.action_reply = reply
             reply.finished.connect(lambda: self.response(reply, "action_reply"))
             self.refresh()
@@ -217,14 +241,14 @@ class HandEyePanel(QWidget):
                     stream = self.stream
                     stream.finished.connect(lambda: self.finished_stream(stream))
             else:
-                self.status.setText(str(data.get("message", "")))
+                self.action_status.setText(str(data.get("message", "")))
                 self.poll()
         except ValueError as error:
             if slot == "poll_reply":
                 self.snapshot = {}
                 self.summary.setText(f"Waiting for calibration service: {error}")
             else:
-                self.status.setText(f"Calibration request failed: {error}")
+                self.action_status.setText(f"Calibration request failed: {error}")
         finally:
             reply.deleteLater()
             self.refresh()
@@ -284,6 +308,7 @@ class HandEyePanel(QWidget):
                 reply.abort()
         self.preview.setText("Waiting for camera preview")
         self.summary.clear()
+        self.action_status.clear()
         self.results.clear()
         self.samples.clear()
         self.frame_buffer.clear()

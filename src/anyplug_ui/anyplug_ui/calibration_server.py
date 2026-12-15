@@ -1,0 +1,322 @@
+"""Loopback HTTP provider for the Control Center hand–eye calibration page."""
+import argparse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+from threading import Lock, Thread
+from time import monotonic, sleep
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.executors import ExternalShutdownException
+from scipy.spatial.transform import Rotation
+
+from .calibration_geometry import CircleGrid, solve
+from .calibration_ros import CalibrationROS, FLEXIV, PULSA
+
+
+def bgr_frame(msg):
+    formats = {
+        "mono8": (1, cv2.COLOR_GRAY2BGR), "rgb8": (3, cv2.COLOR_RGB2BGR),
+        "bgr8": (3, None), "rgba8": (4, cv2.COLOR_RGBA2BGR), "bgra8": (4, cv2.COLOR_BGRA2BGR),
+    }
+    if msg.encoding not in formats:
+        raise ValueError(f"Unsupported RGB encoding: {msg.encoding}")
+    channels, conversion = formats[msg.encoding]
+    if msg.width <= 0 or msg.height <= 0 or msg.step < msg.width * channels or len(msg.data) < msg.step * msg.height:
+        raise ValueError("Malformed ROS image data")
+    frame = np.ndarray((msg.height, msg.width, channels), dtype=np.uint8, buffer=msg.data,
+                       strides=(msg.step, channels, 1))
+    return frame if conversion is None else cv2.cvtColor(frame, conversion)
+
+
+def save_json(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+    temporary.replace(path)
+
+
+class CalibrationSession:
+    def __init__(self, ros, args):
+        self.ros = ros
+        self.mode = args.calibration_mode
+        self.grid = CircleGrid(args.pattern_cols, args.pattern_rows, args.circle_spacing, args.grid_type == "asymmetric")
+        self.min_samples = args.min_samples
+        self.directory = args.results_dir / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{self.mode}-{args.arm_model}"
+        self.samples = []
+        self.result = None
+        self.message = "Detect the board, then capture with the arm stationary."
+        self.pattern = "Waiting for board detection"
+        self.camera_frame = None
+        self.reference = None
+        self.command = Lock()
+        self.detection_preview = None
+
+    def _frame(self, after=None):
+        msg, K, D = self.ros.camera(after)
+        return bgr_frame(msg), msg, K, D
+
+    def _detect(self, frame, K, D):
+        try:
+            target, centers, rms = self.grid.estimate(frame, K, D)
+        except (ValueError, cv2.error):
+            self.pattern = "Board detection failed"
+            self.detection_preview = None
+            raise
+        self.pattern = f"Grid detected · {rms:.2f} px RMS"
+        marked = frame.copy()
+        cv2.drawChessboardCorners(marked, (self.grid.cols, self.grid.rows), centers, True)
+        preview = marked.copy()
+        cv2.putText(preview, "Detected board", (12, 27), cv2.FONT_HERSHEY_SIMPLEX, .65, (100, 235, 255), 2)
+        self.detection_preview = (monotonic() + 1.7, preview)
+        return target, marked, rms
+
+    def detect(self):
+        frame, _, K, D = self._frame()
+        self._detect(frame, K, D)
+        return self.pattern
+
+    def capture(self):
+        first = self.ros.robot()
+        frame, msg, K, D = self._frame(after=first.received)
+        second = self.ros.robot(after=monotonic())
+        if first.source != second.source or first.frame != second.frame:
+            raise ValueError("Arm feedback source changed during capture. Hold still and retry.")
+        translation = np.linalg.norm(first.matrix[:3, 3] - second.matrix[:3, 3])
+        angle = Rotation.from_matrix(first.matrix[:3, :3].T @ second.matrix[:3, :3]).magnitude()
+        if translation > 0.001 or angle > np.deg2rad(0.35):
+            raise ValueError("The arm moved during capture. Wait for it to settle and retry.")
+        if self.camera_frame is not None and msg.header.frame_id != self.camera_frame:
+            raise ValueError("Camera optical frame changed. Start a new calibration session.")
+        if self.reference is not None and second.frame != self.reference:
+            raise ValueError("Arm reference frame changed. Start a new calibration session.")
+        target, vis, rms = self._detect(frame, K, D)
+        if rms > 0.5:
+            raise ValueError(f"Board reprojection RMS {rms:.2f} px exceeds 0.50 px")
+        stamp = msg.header.stamp
+        if self.samples and self.samples[-1]["image_stamp"] == [stamp.sec, stamp.nanosec]:
+            raise ValueError("The last exposure was already captured")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        index = len(self.samples) + 1
+        images = self.directory / "images"
+        images.mkdir(exist_ok=True)
+        image_file = f"images/{index:03d}.png"
+        if not cv2.imwrite(str(self.directory / image_file), vis):
+            raise OSError("Could not save board image")
+        self.camera_frame = msg.header.frame_id
+        self.reference = second.frame
+        sample = dict(
+            sample_id=index, T_base_tcp=second.matrix.tolist(), T_camera_target=target.tolist(),
+            robot_reference_mode="tcp", calibration_mode=self.mode,
+            robot_pose_source=second.source, reprojection_rms_px=rms, image=image_file,
+            image_stamp=[stamp.sec, stamp.nanosec], image_size=[msg.width, msg.height],
+            camera_matrix=K.tolist(), distortion=D.tolist(),
+        )
+        self.samples.append(sample)
+        try:
+            self.save()
+        except OSError:
+            self.samples.pop()
+            raise
+        self.result = None
+        return f"Captured sample {index} · {rms:.2f} px RMS"
+
+    def metadata(self):
+        pulsa = self.ros.arm_model == PULSA
+        return dict(
+            run_id=self.directory.name, calibration_mode=self.mode, robot_reference_mode="tcp",
+            arm_model=self.ros.arm_model, robot_base_frame=self.reference,
+            robot_tool_reference="dobot_tool0" if pulsa else "flexiv_feedback_tcp",
+            camera_optical_frame=self.camera_frame, color_topic=self.ros.color_topic,
+            camera_info_topic=self.ros.info_topic, color_rectified=self.ros.rectified,
+            grid_type="asymmetric" if self.grid.asymmetric else "symmetric",
+            pattern_cols=self.grid.cols, pattern_rows=self.grid.rows,
+            circle_spacing_m=self.grid.spacing_m,
+        )
+
+    def save(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        save_json(self.directory / "samples.json", {**self.metadata(), "samples": self.samples})
+        return f"Saved {len(self.samples)} samples to {self.directory}"
+
+    def delete_last(self):
+        if not self.samples:
+            raise ValueError("No sample to delete")
+        sample = self.samples.pop()
+        try:
+            self.save()
+        except OSError:
+            self.samples.append(sample)
+            raise
+        self.result = None
+        (self.directory / sample["image"]).unlink(missing_ok=True)
+        return "Removed the last sample"
+
+    def calibrate(self):
+        if len(self.samples) < self.min_samples:
+            raise ValueError(f"Capture at least {self.min_samples} samples first")
+        result = {**self.metadata(), "sample_count": len(self.samples), **solve(self.samples, self.mode)}
+        save_json(self.directory / "handeye_result.json", result)
+        self.result = result
+        return f"Saved {result['result_transform']} to {self.directory / 'handeye_result.json'}"
+
+    def status(self):
+        try:
+            msg, _, _ = self.ros.camera()
+            camera_ok, camera = True, f"{msg.header.frame_id} · {msg.width} × {msg.height}"
+        except ValueError as error:
+            camera_ok, camera = False, str(error)
+        robot_ok, robot = self.ros.robot_status()
+        result, matrix = "No calibration result", ""
+        if self.result:
+            name = self.result["recommended_method"]
+            key = self.result["result_transform"]
+            method = self.result["methods"][name]
+            quality = method["validation"]
+            result = (f"{key} · {name} · mean residual {quality['translation_error_mm']['mean']:.2f} mm, "
+                      f"{quality['rotation_error_deg']['mean']:.2f}°")
+            matrix = np.array2string(np.asarray(method[key]), precision=7)
+        samples = list(self.samples)
+        return dict(
+            calibration_mode_label="Eye in hand" if self.mode == "eye-in-hand" else "Eye to hand",
+            camera=camera, camera_ok=camera_ok, robot=robot, robot_ok=robot_ok,
+            arm_model=self.ros.arm_model, capture_ready=camera_ok and robot_ok,
+            capture_status="Hold the arm stationary and capture" if camera_ok and robot_ok else "Waiting for inputs",
+            message=self.message, pattern=self.pattern, sample_count=len(samples), min_samples=self.min_samples,
+            save_path=str(self.directory), result=result, result_matrix=matrix,
+            samples=[dict(id=s["sample_id"], pattern=f"{s['reprojection_rms_px']:.2f} px",
+                          z=f"{s['T_camera_target'][2][3]:.3f} m",
+                          robot_position=", ".join(f"{row[3]:.3f}" for row in s["T_base_tcp"][:3]))
+                     for s in samples],
+        )
+
+    def jpeg(self):
+        detection = self.detection_preview
+        if detection is not None and monotonic() < detection[0]:
+            frame = detection[1]
+        else:
+            frame, _, _, _ = self._frame()
+        height, width = frame.shape[:2]
+        if width > 960:
+            frame = cv2.resize(frame, (960, round(height * 960 / width)), interpolation=cv2.INTER_AREA)
+        ok, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 78])
+        if not ok:
+            raise ValueError("Could not encode the preview")
+        return data.tobytes()
+
+
+class SessionHandler(BaseHTTPRequestHandler):
+    def log_message(self, _format, *_args):
+        pass
+
+    def send_json(self, value):
+        data = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        session = self.server.session
+        if self.path == "/api/status":
+            self.send_json(session.status())
+        elif self.path == "/video.mjpg":
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                while rclpy.ok():
+                    try:
+                        jpeg = session.jpeg()
+                    except (ValueError, cv2.error):
+                        sleep(0.15)
+                        continue
+                    self.wfile.write(f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode())
+                    self.wfile.write(jpeg + b"\r\n")
+                    sleep(0.14)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        session = self.server.session
+        action = {
+            "/api/detect": session.detect, "/api/capture": session.capture, "/api/calibrate": session.calibrate,
+            "/api/delete_last": session.delete_last, "/api/save": session.save,
+        }.get(self.path)
+        if action is None:
+            self.send_error(404)
+            return
+        if not session.command.acquire(blocking=False):
+            self.send_json({"ok": False, "message": "A calibration action is already running."})
+            return
+        try:
+            session.message = action()
+            self.send_json({"ok": True, "message": session.message})
+        except (ValueError, OSError, RuntimeError, cv2.error) as error:
+            session.message = str(error)
+            self.send_json({"ok": False, "message": session.message})
+        finally:
+            session.command.release()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arm-model", required=True, choices=[FLEXIV, PULSA])
+    parser.add_argument("--port", type=int, default=8050)
+    parser.add_argument("--calibration-mode", choices=["eye-in-hand", "eye-to-hand"], default="eye-in-hand")
+    parser.add_argument("--color-topic", default="/cam0/color/image_rect_raw")
+    parser.add_argument("--camera-info-topic", default="/cam0/color/camera_info")
+    parser.add_argument("--image-rectified", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--grid-type", choices=["asymmetric", "symmetric"], default="asymmetric")
+    parser.add_argument("--pattern-cols", type=int, default=CircleGrid.cols)
+    parser.add_argument("--pattern-rows", type=int, default=CircleGrid.rows)
+    parser.add_argument("--circle-spacing", type=float, default=0.020)
+    parser.add_argument("--min-samples", type=int, default=15)
+    ros_home = Path(os.environ.get("ROS_HOME", str(Path.home() / ".ros")))
+    parser.add_argument("--results-dir", type=Path, default=ros_home / "anyplug" / "calibration")
+    args = parser.parse_args(argv)
+    if (args.min_samples < 3 or min(args.pattern_cols, args.pattern_rows) < 2
+            or not np.isfinite(args.circle_spacing) or args.circle_spacing <= 0):
+        parser.error("Use at least three samples and a grid with positive dimensions and spacing")
+    args.results_dir = args.results_dir.expanduser()
+    return args
+
+
+def main():
+    args = parse_args()
+    cv2.setNumThreads(2)
+    rclpy.init()
+    node = None
+    server = None
+    worker = None
+    try:
+        try:
+            node = CalibrationROS(args.arm_model, args.color_topic, args.camera_info_topic, args.image_rectified)
+        except ImportError as error:
+            raise SystemExit(f"Load the ROS workspace for {args.arm_model}: {error}") from error
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), SessionHandler)
+        server.session = CalibrationSession(node, args)
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        print(f"Calibration ready on 127.0.0.1:{args.port} · {args.arm_model} · {server.session.directory}", flush=True)
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        if server is not None:
+            if worker is not None:
+                server.shutdown()
+            server.server_close()
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

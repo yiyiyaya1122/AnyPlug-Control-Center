@@ -884,11 +884,13 @@ class Tasks(Page):
 class Calibration(Page):
     def __init__(self, backend):
         super().__init__(backend, "Calibration", "Mock collection workflow and calibration availability")
+        self.handeye = None
         if getattr(backend, "legacy", False):
             from .handeye import HandEyePanel
 
             self.caption.setText("Calibrate a wrist-mounted or fixed ROS camera")
-            self.put(HandEyePanel(backend))
+            self.handeye = HandEyePanel(backend)
+            self.put(self.handeye)
             return
         self.samples = 0
         self.method = QComboBox()
@@ -921,6 +923,9 @@ class Calibration(Page):
         self.refresh()
 
     def refresh(self):
+        if self.handeye is not None:
+            self.handeye.refresh()
+            return
         b = self.backend
         self.record.setEnabled(b.interactive and self.samples < 6 and b.state == "Ready" and b.owner == "Free")
         self.progress.setValue(self.samples)
