@@ -15,11 +15,30 @@ from anyplug_ui.backend import MockBackend
 from math import radians
 
 from anyplug_ui.legacy import (
-    LegacyBackend, allowed, axis_target, base_step, camera_topics, command_payload, discover_services, dobot_offsets,
-    joint_targets_deg, pulsa_joint_deltas,
+    LegacyBackend, allowed, axis_target, base_step, camera_roles, camera_topics, command_payload, discover_services,
+    dobot_offsets, joint_targets_deg, pulsa_joint_deltas,
 )
 from anyplug_ui.pages import LegacyArmPanel
 from anyplug_ui.widgets import ros_image
+
+
+def test_devices_follow_machine_yaml_instead_of_a_fixed_camera_list():
+    backend = SimpleNamespace(
+        site_profiles={
+            "arm_main": {"model": "flexiv_rizon4"},
+            "tool_main": {"model": "dahuan_rgi"},
+            "cam_0": {"model": "realsense_d405"},
+            "cam_1": {"model": "realsense_d405"},
+        },
+        manager_snapshot={"devices": [
+            {"id": "cam_3", "kind": "camera", "saved": {"model": "realsense_d405"}},
+            {"id": "camera_berxel", "kind": "camera", "saved": {"model": "berxel_100e"}},
+        ]},
+        camera_sources={},
+    )
+    profile = LegacyBackend.make_profile(backend)
+    assert [device.role for device in profile.devices] == ["arm_main", "tool_main", "cam_0", "cam_1"]
+    assert camera_roles(backend.site_profiles) == ("cam_0", "cam_1")
 
 
 def test_camera_discovery_raw_preferred_and_depth_opt_in():
@@ -29,8 +48,8 @@ def test_camera_discovery_raw_preferred_and_depth_opt_in():
         "/cam_1/depth/image_rect_raw": ("sensor_msgs/msg/Image",),
         "/camera_berxel/color/color_raw": ("sensor_msgs/msg/Image",),
     }
-    sources = camera_topics(graph)
-    assert len(sources) == 5
+    sources = camera_topics(graph, ("cam_0", "cam_1", "cam_3", "camera_berxel"))
+    assert set(sources) == {"cam_0", "cam_1", "cam_3", "camera_berxel"}
     assert sources["cam_0"]["RGB"][0].endswith("/compressed")
     assert set(sources["cam_1"]) == {"RGB", "Depth"}
     assert "RGB" in sources["camera_berxel"]

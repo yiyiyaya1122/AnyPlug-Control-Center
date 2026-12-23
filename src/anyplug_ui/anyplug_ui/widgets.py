@@ -3,7 +3,8 @@ from math import cos, sin
 from pathlib import Path
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt5.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen
+import numpy as np
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
@@ -205,6 +206,68 @@ class WrenchPlot(QWidget):
             painter.drawPath(path)
 
 
+def mock_camera_frame(width, height, role, stream, phase, overlay):
+    """Paint a lit washer/socket view so Mock cameras read as a workcell, not a diagram."""
+    width, height = max(2, int(width)), max(2, int(height))
+    yy, xx = np.mgrid[0:height, 0:width]
+    nx = xx / max(width - 1, 1)
+    ny = yy / max(height - 1, 1)
+    drift = 18 * sin(phase * 0.9 + (1.7 if "global" in role else 0.0))
+    rgb = np.zeros((height, width, 3), dtype=np.float32)
+    rgb[..., 0] = 42 + 26 * ny
+    rgb[..., 1] = 48 + 28 * ny
+    rgb[..., 2] = 54 + 30 * ny
+    belt = (ny > 0.70) & (ny < 0.94)
+    rgb[belt] = (26, 28, 30)
+    rgb[belt] += (8 * np.sin((nx[belt] * width + phase * 18) * 0.08))[:, None]
+    panel = (nx > 0.16) & (nx < 0.84) & (ny > 0.12) & (ny < 0.74)
+    shade = 0.82 + 0.18 * (1 - ny) + 0.06 * (0.5 - nx)
+    rgb[panel] = np.stack((222 * shade[panel], 224 * shade[panel], 226 * shade[panel]), axis=-1)
+    door_x, door_y = width * 0.50 + drift, height * 0.48
+    radius = min(width, height) * 0.20
+    dist = np.sqrt((xx - door_x) ** 2 + (yy - door_y) ** 2)
+    ring = (dist < radius + 10) & (dist >= radius)
+    door = dist < radius
+    rgb[ring] = (176, 180, 184)
+    glass = 16 + 55 * np.clip(1 - dist / radius, 0, 1) + 18 * np.clip((door_x - xx) / radius, 0, 1)
+    rgb[door] = np.stack((glass[door] * 0.55, glass[door] * 0.7, glass[door] * 0.9), axis=-1)
+    plate = (np.abs(xx - door_x) < width * 0.085) & (np.abs(yy - door_y) < height * 0.075)
+    rgb[plate] = (206, 198, 176)
+    for hole in (-width * 0.028, width * 0.028):
+        socket = (xx - (door_x + hole)) ** 2 + ((yy - door_y) * 1.15) ** 2 < (min(width, height) * 0.018) ** 2
+        rgb[socket] = (22, 18, 16)
+        highlight = (xx - (door_x + hole - 4)) ** 2 + ((yy - (door_y - 3)) * 1.15) ** 2 < (min(width, height) * 0.006) ** 2
+        rgb[highlight] = (110, 98, 78)
+    noise = np.random.default_rng(int(phase * 20) % 1000).normal(0, 2.4, rgb.shape)
+    rgb = np.clip(rgb + noise, 0, 255)
+    vignette = 1 - 0.22 * ((nx - 0.5) ** 2 + (ny - 0.5) ** 2)
+    rgb *= vignette[..., None]
+    if stream == "Depth":
+        depth = 70 + 110 * ny + 40 * door.astype(np.float32) + 25 * plate.astype(np.float32)
+        rgb = np.stack((40 + depth * 0.15, 70 + depth * 0.45, 90 + depth * 0.7), axis=-1)
+    elif stream == "Point cloud":
+        rgb[:] = (12, 16, 20)
+        step = max(6, width // 90)
+        for y in range(step, height - step, step):
+            for x in range(step, width - step, step):
+                dist = ((x - width * 0.5 - drift) ** 2 / width ** 2 + (y / height - 0.5) ** 2) ** 0.5
+                color = np.array([40 + 180 * dist, 190 - 80 * dist, 210 - 40 * dist])
+                rgb[y:y + 2, x:x + 2] = np.clip(color, 0, 255)
+    image = np.ascontiguousarray(rgb.astype(np.uint8))
+    frame = QImage(image.data, width, height, 3 * width, QImage.Format_RGB888).copy()
+    if overlay and stream == "RGB":
+        painter = QPainter(frame)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#8df0c0"), 2))
+        painter.setBrush(Qt.NoBrush)
+        box_w, box_h = width * 0.20, height * 0.18
+        painter.drawRect(QRectF(width * 0.50 + drift - box_w / 2, height * 0.48 - box_h / 2, box_w, box_h))
+        painter.setPen(QColor("#8df0c0"))
+        painter.drawText(QPointF(width * 0.50 + drift - box_w / 2, height * 0.48 - box_h / 2 - 6), "Socket")
+        painter.end()
+    return frame
+
+
 class CameraPreview(QWidget):
     """Render a moving synthetic image on demand; no camera is opened."""
     def __init__(self):
@@ -255,43 +318,9 @@ class CameraPreview(QWidget):
             painter.setPen(QColor("#9aabbb"))
             painter.drawText(self.rect(), Qt.AlignCenter, "No camera frames")
             return
-        w, h = self.width(), self.height()
-        painter.save()
-        painter.scale(w/640, h/360)
-        grad = QLinearGradient(0, 0, 600, 370)
-        grad.setColorAt(0, QColor("#172936"))
-        grad.setColorAt(1, QColor("#324453"))
-        painter.fillRect(QRectF(0, 0, 640, 360), grad)
-        dx = 40*sin(self.phase*.9 + (1.7 if "global" in self.device.role else 0))
-        if self.stream == "Point cloud":
-            painter.setPen(Qt.NoPen)
-            for x in range(36, 608, 10):
-                for y in range(48, 320, 10):
-                    distance = ((x-325-dx)**2+(y-175)**2)**.5
-                    painter.setBrush(QColor.fromHsvF(min(.7, distance/480), .74, .83))
-                    painter.drawEllipse(QPointF(x, y+6*sin(x*.02)), 2, 2)
-        else:
-            painter.setPen(QPen(QColor("#5a707c"), 1))
-            for i in range(18):
-                y = 52 + i*16
-                painter.drawLine(QPointF(40, y), QPointF(600, y+28))
-            depth = self.stream == "Depth"
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(QColor("#4764c2" if depth else "#485966"))
-            painter.drawRoundedRect(QRectF(60, 75, 520, 210), 12, 12)
-            painter.setBrush(QColor("#36acbd" if depth else "#8a989d"))
-            painter.drawRoundedRect(QRectF(116, 117, 392, 130), 8, 8)
-            painter.setBrush(QColor("#fbc065" if depth else "#cad3d9"))
-            painter.drawRoundedRect(QRectF(279+dx, 145, 92, 63), 7, 7)
-            painter.setBrush(QColor("#675b95" if depth else "#384650"))
-            painter.drawEllipse(QPointF(300+dx, 172), 6, 9)
-            painter.drawEllipse(QPointF(348+dx, 172), 6, 9)
-            painter.setPen(QPen(QColor("#8df0c0"), 2))
-            if self.overlay:
-                painter.setBrush(Qt.NoBrush)
-                painter.drawRect(QRectF(268+dx, 134, 116, 84))
-                painter.drawText(QPointF(268+dx, 128), "Mock socket")
-        painter.restore()
+        image = mock_camera_frame(self.width(), self.height(), self.device.role, self.stream,
+                                  self.phase, self.overlay)
+        painter.drawImage(self.rect(), image)
         painter.setFont(QFont("DejaVu Sans Mono", 9))
         painter.setPen(QColor("#73e2ee"))
         painter.drawText(14, 23, f"MOCK FRAME  /  {self.device.role}  /  {self.stream.upper()}")

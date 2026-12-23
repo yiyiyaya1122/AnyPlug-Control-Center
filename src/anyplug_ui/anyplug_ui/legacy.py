@@ -12,7 +12,6 @@ from PyQt5.QtCore import QTimer, pyqtSignal
 
 from .backend import ArmReadback, Backend, Device, Workcell, device
 
-SITE_CAMERAS = ("cam_0", "cam_1", "cam_3", "cam_4", "camera_berxel")
 IMAGE = "sensor_msgs/msg/Image"
 COMPRESSED = "sensor_msgs/msg/CompressedImage"
 TASK_ACTION = "/task_action_server"
@@ -162,7 +161,12 @@ def wrench_values(values):
     return ()
 
 
-def camera_topics(graph, roles=SITE_CAMERAS):
+def camera_roles(profiles):
+    return tuple(role for role, spec in profiles.items()
+                 if spec.get("model") in ("realsense_d405", "berxel_100e"))
+
+
+def camera_topics(graph, roles=()):
     """Match the two installed camera drivers, preferring ordinary raw frames."""
     result = {}
     for role in roles:
@@ -319,28 +323,34 @@ class LegacyBackend(Backend):
         self.thread = Thread(target=self.spin, name="legacy-ros", daemon=True)
         self.thread.start()
 
+    def refresh_site_profiles(self):
+        profiles = site_machine_profiles()
+        if profiles == self.site_profiles:
+            return False
+        self.site_profiles = profiles
+        return True
+
     def make_profile(self):
-        models = {d["id"]: (d.get("active") or d.get("saved") or {}).get("model")
-                  for d in self.manager_snapshot.get("devices", [])}
-        if not models:
-            models = {role: spec["model"] for role, spec in self.site_profiles.items()}
-        camera_roles = tuple(d["id"] for d in self.manager_snapshot.get("devices", []) if d["kind"] == "camera")
-        if not camera_roles:
-            camera_roles = tuple(role for role, spec in self.site_profiles.items()
-                                 if spec["model"] in ("realsense_d405", "berxel_100e")) or SITE_CAMERAS
-        cameras = tuple(device(role, "camera", "100E" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else f"D405 · {role}",
-                               "Berxel" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else "RealSense",
-                               *("depth" if name == "Depth" else "rgb" for name in streams))
-                        for role in camera_roles for streams in (self.camera_sources.get(role, {}),))
-        arm_model = models.get(ARM) or "flexiv_rizon4"
-        arm = (Device(ARM, "arm", PULSA, "DOBOT", "ROS 2", PULSA_JOINTS) if arm_model == PULSA else
-               Device(ARM, "arm", "flexiv_rizon4", "Flexiv", "ROS 2", JOINTS))
-        return Workcell("all-in-one", (
-            arm,
-            Device(TOOL, "tool", "RGI", "DH Robotics", "ROS 2",
-                   capabilities=(("linear_axis", "Supported"), ("rotation_axis", "Supported"))),
-            *(Device(d.role, d.kind, d.model, d.vendor, "ROS 2", capabilities=d.capabilities) for d in cameras),
-        ))
+        models = {role: spec["model"] for role, spec in self.site_profiles.items()}
+        for item in self.manager_snapshot.get("devices", []):
+            if item["id"] in models:
+                models[item["id"]] = (item.get("active") or item.get("saved") or {}).get("model") or models[item["id"]]
+        devices = []
+        for role, spec in self.site_profiles.items():
+            model = models.get(role) or spec["model"]
+            if role == ARM:
+                devices.append(Device(ARM, "arm", PULSA, "DOBOT", "ROS 2", PULSA_JOINTS) if model == PULSA else
+                               Device(ARM, "arm", "flexiv_rizon4", "Flexiv", "ROS 2", JOINTS))
+            elif role == TOOL:
+                devices.append(Device(TOOL, "tool", "RGI", "DH Robotics", "ROS 2",
+                                      capabilities=(("linear_axis", "Supported"), ("rotation_axis", "Supported"))))
+            elif spec["model"] in ("realsense_d405", "berxel_100e"):
+                berxel = model == "berxel_100e"
+                streams = self.camera_sources.get(role, {})
+                devices.append(device(role, "camera", "100E" if berxel else f"D405 · {role}",
+                                      "Berxel" if berxel else "RealSense",
+                                      *("depth" if name == "Depth" else "rgb" for name in streams)))
+        return Workcell("all-in-one", tuple(devices))
 
     def receive(self):
         def new(name):
@@ -350,6 +360,9 @@ class LegacyBackend(Backend):
                 return item
             return None
 
+        if self.refresh_site_profiles():
+            self.profile = self.make_profile()
+            self.inventory_changed.emit()
         manager = new("manager")
         if manager:
             self.manager_time, self.manager_snapshot = manager
@@ -910,9 +923,7 @@ class LegacyBackend(Backend):
                             if self.task_active:
                                 task_finished("Task server disconnected. Verify device state.")
 
-                    profile = self.incoming.get("manager")
-                    roles = tuple(d["id"] for d in profile[1].get("devices", []) if d["kind"] == "camera") if profile else SITE_CAMERAS
-                    sources = camera_topics(dict(node.get_topic_names_and_types()), roles)
+                    sources = camera_topics(dict(node.get_topic_names_and_types()), camera_roles(self.site_profiles))
                     services = dict(node.get_service_names_and_types())
                     available = discover_services(services, self._ros_arm_model()) if self.controls else {}
                     pose_path, pose_type = PULSA_POSE_SERVICE

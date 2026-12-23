@@ -30,7 +30,7 @@ ros2 launch anyplug_ui legacy_camera_preview.launch.py
 ros2 run anyplug_ui control_center --backend legacy
 ```
 
-进入 Cameras，从 Device 选择 cam_0、cam_1、cam_3、cam_4 或 camera_berxel，并切换 RGB / Depth。四台 RealSense 的标签沿用现场角色，SDK 序列号在 `src/anyplug_ui/config/all_in_one_preview.yaml`。与其他使用同一相机的采集进程共用时，优先使用已发布的 ROS 话题。真实模式按被选中的相机和图像类型订阅；真实点云预览待接入。
+进入 Cameras，从 Device 选择工位 YAML 里启用的相机，并切换 RGB / Depth。Devices 列表按 `~/.ros/plugconfig/anyplug.machine.yaml` 加载。与其他使用同一相机的采集进程共用时，优先使用已发布的 ROS 话题。真实模式按被选中的相机和图像类型订阅；真实点云预览待接入。
 
 ## 机械臂和大寰
 

@@ -246,7 +246,9 @@ class Overview(Page):
             self.cards.addWidget(wrap(entry))
             self.device_entries[d.role] = chip
         if not self.device_entries:
-            self.cards.addWidget(label("Waiting for the backend inventory", "muted", wrap=True))
+            empty = ("No devices in the machine YAML" if getattr(self.backend, "legacy", False)
+                     else "Waiting for the backend inventory")
+            self.cards.addWidget(label(empty, "muted", wrap=True))
         self.cards.addStretch()
         self.refresh()
 

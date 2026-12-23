@@ -13,6 +13,12 @@ from PyQt5.QtCore import QLineF, QPointF, Qt, QTimer
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QWidget
 
+try:
+    from .scene_render import VtkScene, load_visuals
+except ImportError:
+    VtkScene = None
+    load_visuals = None
+
 
 @dataclass
 class Part:
@@ -238,6 +244,15 @@ class RobotScene(QWidget):
         self.loader_timer = QTimer(self, interval=35)
         self.loader_timer.timeout.connect(self.poll_model)
         self.line_pos = 0.
+        self.visuals = []
+        self.vtk_scene = None
+        if VtkScene is not None:
+            try:
+                self.vtk_scene = VtkScene()
+                self.vtk_scene.set_station(station)
+            except Exception as error:
+                self.vtk_scene = None
+                self.error = str(error)
         self.reset()
         self.setMinimumSize(250, 210)
 
@@ -291,6 +306,9 @@ class RobotScene(QWidget):
             self.moving = False
             self.model, self.error, self.parts = model, "", {}
             self.robot_cache.clear()
+            self.visuals = []
+            if self.vtk_scene is not None:
+                self.vtk_scene.set_robot(model, [])
             self.pending = request_model(self.models, model) if model in ("flexiv_rizon4", "dobot_pulsa7") else None
             if self.pending is not None:
                 self.loader_timer.start()
@@ -308,8 +326,12 @@ class RobotScene(QWidget):
         try:
             self.parts = self.pending.result()
             self.robot_cache.clear()
-        except (OSError, ValueError, ET.ParseError) as error:
+            if self.vtk_scene is not None and load_visuals is not None:
+                self.visuals = load_visuals(self.models, self.model)
+                self.vtk_scene.set_robot(self.model, self.visuals)
+        except (OSError, ValueError, ET.ParseError, RuntimeError) as error:
             self.error = str(error)
+            self.vtk_scene = None
         finally:
             self.pending = None
             self.loader_timer.stop()
@@ -374,15 +396,11 @@ class RobotScene(QWidget):
                              origin_[1] - vertical*scale*perspective], axis=-1), depth
         return project, forward
 
-    def _robot(self):
-        low_detail = self.fast or self.moving
-        if low_detail in self.robot_cache:
-            return self.robot_cache[low_detail]
+    def _frames(self):
         # The PULSA CAD base faces opposite the controller's user=0 frame.
         # Rotate the rendered model about Z without altering reported joints or commands.
         base = np.diag([-1., -1., 1., 1.]) if self.model == "dobot_pulsa7" else np.eye(4)
         frames = {"": base}
-        geometry = []
         def place(name):
             if name in frames:
                 return frames[name]
@@ -391,12 +409,22 @@ class RobotScene(QWidget):
             rot = Rotation.from_rotvec(np.array(part.axis)*angle).as_matrix()
             frame = place(part.parent) @ part.frame @ pose(orientation=rot)
             frames[name] = frame
-            for (vertices, surface, interactive), local_frame, color in part.meshes:
-                mesh = interactive if low_detail else vertices
-                geometry.append((transform(mesh, frame @ local_frame), color, surface))
             return frame
         for name in self.parts:
             place(name)
+        return frames
+
+    def _robot(self):
+        low_detail = self.fast or self.moving
+        if low_detail in self.robot_cache:
+            return self.robot_cache[low_detail]
+        frames = self._frames()
+        geometry = []
+        for name, part in self.parts.items():
+            frame = frames[name]
+            for (vertices, surface, interactive), local_frame, color in part.meshes:
+                mesh = interactive if low_detail else vertices
+                geometry.append((transform(mesh, frame @ local_frame), color, surface))
         self.robot_cache[low_detail] = geometry
         return geometry
 
@@ -410,6 +438,9 @@ class RobotScene(QWidget):
     def draw_scene(self, painter):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.fillRect(self.rect(), QColor("#101922"))
+        if self.vtk_scene is not None:
+            self._draw_vtk(painter)
+            return
         project, forward = self._projector()
         painter.setPen(QPen(QColor("#243443"), 1))
         grid, _ = project(GRID)
@@ -453,6 +484,28 @@ class RobotScene(QWidget):
                 last_shade = current_shade
             painter.drawPolygon(QPolygonF([QPointF(*point) for point in vertices]))
         painter.setRenderHint(QPainter.Antialiasing)
+        self._draw_overlays(painter, project)
+
+    def _draw_vtk(self, painter):
+        try:
+            if self.parts:
+                self.vtk_scene.update_robot(self._frames(), "Robot" in self.layers)
+            self.vtk_scene.set_station(self.station)
+            self.vtk_scene.update_station("Workcell" in self.layers, self.line_pos)
+            self.vtk_scene.set_layers(self.layers, self.station)
+            image = self.vtk_scene.render(self.width(), self.height(), self.azimuth, self.elevation,
+                                          self.zoom, self.pan, self.station)
+            painter.drawImage(self.rect(), image)
+        except Exception as error:
+            self.error = str(error)
+            self.vtk_scene = None
+            self.draw_scene(painter)
+            return
+        project, _ = self._projector()
+        self._draw_overlays(painter, project)
+
+    def _draw_overlays(self, painter, project):
+        painter.setRenderHint(QPainter.Antialiasing)
         if "Axes" in self.layers:
             positions, _ = project(np.array([(0,0,0), (.25,0,0), (0,.25,0), (0,0,.25)]))
             for point, color, axis in zip(positions[1:], ("#ef7076", "#63ce9b", "#58aef4"), ("+X", "+Y", "+Z")):
@@ -461,7 +514,7 @@ class RobotScene(QWidget):
                 painter.drawLine(QPointF(*positions[0]), tip)
                 painter.drawText(tip + QPointF(4, -4), axis)
         if self.station and "Target" in self.layers:
-            pos, _ = project(np.array([(.875, (self.line_pos % 1.65)-.55, 1.225)]))
+            pos, _ = project(np.array([(.88, (self.line_pos % 1.65)-.55, .50)]))
             center = QPointF(*pos[0])
             painter.setPen(QPen(QColor("#58edbb"), 2))
             painter.setBrush(Qt.NoBrush)
@@ -471,11 +524,13 @@ class RobotScene(QWidget):
         painter.setFont(QFont("DejaVu Sans Mono", 9))
         painter.drawText(14, 23, "WORKCELL PREVIEW" if self.station else "KINEMATIC PREVIEW")
         painter.setPen(QColor("#99aabd"))
-        surface = any(mesh[0][1] for part in self.parts.values() for mesh in part.meshes)
-        asset_label = "Mesh surface" if surface else "Convex preview"
+        if self.vtk_scene is not None:
+            asset_label = "CAD mesh"
+        else:
+            surface = any(mesh[0][1] for part in self.parts.values() for mesh in part.meshes)
+            asset_label = "Mesh surface" if surface else "Convex preview"
         status = f"{asset_label} · Mock station" if self.mode.startswith("MOCK") else (
             f"{asset_label} · Live joint feedback" if self.positions else f"{asset_label} · No joint feedback")
-
         if self.pending is not None:
             status = "Loading model geometry"
         elif not self.parts:
