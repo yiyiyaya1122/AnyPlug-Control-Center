@@ -1,8 +1,18 @@
 """Translate legacy machine YAML to validated device profiles."""
+from pathlib import Path
+import os
 import re
 import yaml
 
 from .registry import slot, validate
+
+SITE_MACHINE_YAML = Path.home() / ".ros" / "plugconfig" / "anyplug.machine.yaml"
+
+
+def machine_yaml_path(configured=""):
+    """Return the machine YAML path: explicit override, else the site file."""
+    text = str(configured or os.environ.get("ANYPLUG_MACHINE_YAML", "")).strip()
+    return Path(text).expanduser() if text else SITE_MACHINE_YAML
 
 CAMERA_OPTIONS = {
     "depth_module.depth_profile", "depth_module.color_profile", "rgb_camera.color_profile",
@@ -20,6 +30,16 @@ def flag(value):
     raise ValueError(f"Expected a boolean, got {value!r}")
 
 
+def load_machine_profile(path):
+    source = Path(path).expanduser()
+    if not source.is_file():
+        raise ValueError(f"Machine YAML not found: {source}")
+    text = source.read_text(encoding="utf-8")
+    if len(text.encode()) > 60_000:
+        raise ValueError("Machine YAML exceeds 60 kB")
+    return parse_machine_profile(text)
+
+
 def parse_machine_profile(text):
     try:
         machine = yaml.safe_load(text)
@@ -34,14 +54,25 @@ def parse_machine_profile(text):
             raise ValueError(f"Duplicate device: {role}")
         profiles[role] = validate(role, model, config)
 
-    arm = machine.get("flexiv")
-    if arm is not None:
-        if not isinstance(arm, dict):
+    flexiv = machine.get("flexiv")
+    dobot = machine.get("dobot")
+    if flexiv is not None and dobot is not None:
+        raise ValueError("Configure either flexiv or dobot, not both")
+    if flexiv is not None:
+        if not isinstance(flexiv, dict):
             raise ValueError("flexiv must be a mapping")
-        config = {"serial": arm.get("robot_sn"), "auto_enable": flag(arm.get("auto_enable", False))}
-        if "feedback_rate" in arm:
-            config["feedback_rate"] = arm["feedback_rate"]
+        config = {"serial": flexiv.get("robot_sn"), "auto_enable": flag(flexiv.get("auto_enable", False))}
+        if "feedback_rate" in flexiv:
+            config["feedback_rate"] = flexiv["feedback_rate"]
         add("arm_main", "flexiv_rizon4", config)
+    if dobot is not None:
+        if not isinstance(dobot, dict):
+            raise ValueError("dobot must be a mapping")
+        address = dobot.get("ip", dobot.get("address", dobot.get("ip_address")))
+        config = {"address": address, "auto_enable": flag(dobot.get("auto_enable", False))}
+        if "robot_type" in dobot:
+            config["robot_type"] = dobot["robot_type"]
+        add("arm_main", "dobot_pulsa7", config)
     tool = machine.get("rgi_gripper")
     if tool is not None:
         if not isinstance(tool, dict):

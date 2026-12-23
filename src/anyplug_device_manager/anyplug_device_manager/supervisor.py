@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 
 from .registry import MODELS, SLOTS, command, identity, slot, validate
+from .tmux_runner import TmuxProcess
 
 
 FEEDBACK_TIMEOUT = 2.5
@@ -19,7 +20,7 @@ FEEDBACK_TIMEOUT = 2.5
 class Runtime:
     state: str = "Stopped"
     detail: str = "Driver not running"
-    process: subprocess.Popen | None = None
+    process: subprocess.Popen | TmuxProcess | None = None
     active: dict | None = None
     started: float = 0.
     deadline: float = 0.
@@ -33,9 +34,10 @@ class Runtime:
 
 
 class Supervisor:
-    def __init__(self, path, logs, launcher=command, clock=monotonic):
+    def __init__(self, path, logs, launcher=command, clock=monotonic, process_runner=None):
         self.path, self.logs = Path(path), Path(logs)
         self.launcher, self.clock = launcher, clock
+        self.process_runner = process_runner
         self.runtimes = {name: Runtime() for name in SLOTS}
         self.profiles = {}
         if self.path.is_file():
@@ -66,16 +68,33 @@ class Supervisor:
         self.profiles = updated
         self.runtimes.update({role: Runtime() for role in profiles if role not in self.runtimes})
 
+    def replace(self, profiles):
+        previous = self.profiles
+        self.profiles = {}
+        try:
+            self.store(profiles)
+        except Exception:
+            self.profiles = previous
+            raise
+        for role in list(self.runtimes):
+            if role not in SLOTS and role not in self.profiles and self.runtimes[role].process is None:
+                del self.runtimes[role]
+
+    def spawn(self, role, argv):
+        filename = self.logs / f"{role}.log"
+        if self.process_runner is not None:
+            return self.process_runner(role, argv, filename), filename
+        with filename.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
+        return process, filename
+
     def start(self, role, external, profile=None):
         state = self.runtimes[role]
         profile = profile or self.profiles.get(role)
         self.check_start(role, profile, external)
         try:
-            argv = self.launcher(role, profile)
-            filename = self.logs / f"{role}.log"
-            with filename.open("w", encoding="utf-8") as log:
-                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log,
-                                           stderr=subprocess.STDOUT, start_new_session=True)
+            process, filename = self.spawn(role, self.launcher(role, profile))
         except (OSError, LookupError) as error:
             state.state, state.detail = "Failed", str(error)
             raise ValueError(str(error)) from error
@@ -85,6 +104,24 @@ class Supervisor:
         state.ever_ready = False
         state.next_action, state.next_profile = "", None
         return "Driver launch requested"
+
+    def autostart(self, external):
+        results = []
+        order = {"camera": 0, "tool": 1, "arm": 2}
+        for role in sorted(self.profiles, key=lambda name: (order.get(slot(name)[0], 3), name)):
+            state = self.runtimes[role]
+            if state.process:
+                results.append((role, True, "Managed driver already running"))
+                continue
+            if external.get(role):
+                results.append((role, True, "External driver left in place"))
+                continue
+            try:
+                self.start(role, False)
+                results.append((role, True, "Driver launch requested"))
+            except ValueError as error:
+                results.append((role, False, str(error)))
+        return results
 
     def check_start(self, role, profile, external, *, restarting=False):
         if not profile:
@@ -128,7 +165,9 @@ class Supervisor:
     def request_stop(self, state, detail):
         state.state, state.detail = "Stopping", detail
         state.deadline, state.signal_stage = self.clock() + 5., 0
-        self.send(state, signal.SIGINT)
+        # Tmux panes restart after SIGINT/SIGQUIT, matching the old launcher.
+        # A managed stop uses SIGTERM so the restart loop exits.
+        self.send(state, signal.SIGTERM if isinstance(state.process, TmuxProcess) else signal.SIGINT)
 
     def monitor(self, role, external, feedback):
         state = self.runtimes[role]

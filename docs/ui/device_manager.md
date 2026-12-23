@@ -1,17 +1,20 @@
 # 后台设备管理版本
 
-在 all-in-one 上加载旧驱动和新工作空间，然后启动独立管理器与控制台：
+在 AnyPlug Control Center 仓库根目录运行：
 
 ```bash
-cd /home/midea/projects/ruiw/anyplug
-source /opt/ros/humble/setup.bash
-source /home/midea/projects/anyplug/install/local_setup.bash
-source install/local_setup.bash
-source /home/midea/projects/anyplug/src/help/config/dds.env
-ros2 launch anyplug_ui managed_control_center.launch.py
+./help/start.sh
+./help/start.sh status
+./help/start.sh attach
+./help/start.sh ui-only
+./help/start.sh stop
 ```
 
-可由另一个已加载相同环境的终端用 `ros2 run anyplug_ui control_center --backend managed` 重新打开窗口。关闭窗口后，仍在运行的 launch 保留设备管理器。设备驱动由管理器的独立进程组运行，日志可从页面查看。
+启动脚本创建一个后台 tmux session，默认名为 `anyplug_control`，等待 Device Manager 就绪后启动 UI。Device Manager 按工位 YAML 自动启动启用的硬件，每个角色在同一 session 中拥有一个驱动窗口。驱动、Device Manager 和任务服务退出后会自动重启，最多 300 次，间隔 1 秒。需要重启某个窗口时，附着到 session 后对该窗口按 `Ctrl-C` 或 `Ctrl-\`。需要关闭某个驱动时，结束对应的 tmux 窗口。界面里的 Stop driver 和 `./help/start.sh stop` 会停止进程，不会再拉起。`Ctrl-b d` 脱离 session 后程序继续运行。关闭 UI 后窗口保持关闭，可用 `./help/start.sh ui-only` 在该 session 中重新打开界面。
+
+工位 YAML 默认读取本机固定路径 `~/.ros/plugconfig/anyplug.machine.yaml`。该文件放在仓库外，不进入 git。可用 `machine_yaml:=/path/to/machine.yaml` 或 `ANYPLUG_MACHINE_YAML` 指定其他文件。模板见 `config/anyplug.flexiv.example.yaml` 和 `config/anyplug.dobot.example.yaml`。使用 `auto_start:=false` 只加载配置，随后可在 UI 中逐个启动设备。使用旧驱动时，可以设置 `ANYPLUG_LEGACY_SETUP` 和 `ANYPLUG_DDS_ENV`。如果定义了 `ROS_DOMAIN_ID`，它优先于工位 YAML。脚本将同一套 ROS 环境传给各后台窗口。
+
+`stop` 会先让 Manager 检查任务和设备状态，再停掉它启动的驱动，最后关闭 tmux session。若机械臂状态无法确认，命令会返回阻塞原因，session 继续运行。实时反馈与设备状态可在 UI 中查看，`status` 显示 tmux 内的进程是否退出。
 
 ## 页面操作
 
@@ -23,9 +26,13 @@ ros2 launch anyplug_ui managed_control_center.launch.py
 
 默认配置和会话日志保存在 `~/.config/anyplug-control/`。设备配置是本机文件，启动 UI 或管理器时只恢复配置；驱动需单独启动。不要同时用旧脚本和新管理器管理同一台设备。
 
+## 任务
+
+默认启动 `anyplug_tasks` 的 `task_server`。Tasks 页从任务目录选择行为树，通过 `/task_action_server` 启动、取消和查看结果。`task_server.yaml` 的 `task_ids` 定义可执行的树。当前 `Main` 用于验证框架，仅写日志。要关闭任务服务，可用 `./help/start.sh tasks:=false`。
+
 ## 机械臂和工具
 
-新版启动默认显示 Manual control。可使用 `controls:=false` 启动只读预览。现场授权、驱动就绪后，确认旧 UI 已退出手动控制及自动任务已停止，再勾选 Manual control。已运行的旧控制服务会被复用；没有发现时，管理器会尝试启动旧 task_handle 服务。机器人默认关闭驱动启动时自动使能，需按现场流程使能或明确选择该配置。驱动停止／重启需要任务空闲和设备静止的有效反馈。Robot 的软件停止和设备管理栏的 Stop driver 是独立操作。跨旧进程的独占控制权仍按现场操作规程管理。
+Robot 和 End Effector 页根据设备反馈、控制器状态、服务可用性和自动任务状态启用命令。打开对应页面时，设备管理器会复用已运行的控制服务，或在设备就绪后启动所需的旧 `task_handle` 服务。可使用 `controls:=false` 启动只读预览。机械臂默认关闭驱动启动时自动使能，需按现场流程使能或明确选择该配置。驱动停止／重启需要任务空闲和设备静止的有效反馈。顶栏 Stop robot 和设备管理栏的 Stop driver 是独立操作。跨旧进程的独占控制权仍按现场操作规程管理。
 
 ## 实测记录
 

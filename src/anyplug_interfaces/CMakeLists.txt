@@ -8,9 +8,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DeviceStatus.msg"
   "msg/WorkcellStatus.msg"
   "srv/ManageDevice.srv"
-  "msg/WaypointTask.msg"
-  "msg/WaypointCatalog.msg"
-  "action/RunWaypoints.action"
+  "msg/TaskCatalog.msg"
+  "action/DoTask.action"
+  "msg/TaskStatus.msg"
   DEPENDENCIES std_msgs
 )
 ament_export_dependencies(rosidl_default_runtime)

@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import subprocess
 from time import monotonic
 
 import rclpy
@@ -17,16 +16,18 @@ from rosidl_runtime_py.utilities import get_message
 from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import String
 
+from anyplug_interfaces.msg import TaskStatus
 from anyplug_interfaces.srv import ManageDevice
 
-from .machine_profile import parse_machine_profile
+from .machine_profile import load_machine_profile, parse_machine_profile
 from .registry import joint_hold, slot
 from .supervisor import Runtime, Supervisor
+from .tmux_runner import TmuxProcess, TmuxRunner
 
 STATUS = "/anyplug/device_manager/status"
 SERVICE = "/anyplug/device_manager/manage"
 TASK = "/task_action_server/_action/status"
-WAYPOINT_TASK = "/anyplug/waypoint_task/_action/status"
+TASK_STATE = "/task_status"
 ARM_JOINT = "/robot/feedback_arm_joint"
 DOBOT_JOINT = "/joint_states_robot"
 DOBOT_STATUS = "/dobot_msgs_v4/msg/RobotStatus"
@@ -61,7 +62,17 @@ class ManagerNode(Node):
         except BlockingIOError as error:
             self.lock.close()
             raise ValueError(f"A manager already owns {root}") from error
-        self.supervisor = Supervisor(root / "devices.json", root / "logs")
+        self.session_token = os.environ.get("ANYPLUG_TMUX_TOKEN", "")
+        runner = (TmuxRunner(os.environ["ANYPLUG_TMUX_SESSION"], os.environ.get("ANYPLUG_TMUX_ENV"))
+                  if self.session_token and os.environ.get("TMUX") else None)
+        self.supervisor = Supervisor(root / "devices.json", root / "logs", process_runner=runner)
+        self.shutting_down = False
+        self.autostart_at = None
+        machine_yaml = str(self.declare_parameter("machine_yaml", "").value).strip()
+        auto_start_value = self.declare_parameter("auto_start", True).value
+        auto_start = auto_start_value if isinstance(auto_start_value, bool) else str(auto_start_value).lower() == "true"
+        if machine_yaml:
+            self.apply_machine_yaml(machine_yaml, auto_start)
         self.feedback = {}
         self.stationary = {}
         self.arm_previous = None
@@ -69,14 +80,14 @@ class ManagerNode(Node):
         self.sources = {}
         self.external = {}
         self.task_idle = None
-        self.waypoint_idle = True
+        self.server_task_idle = None
         self.control_worker = Runtime()
         self.graph_due = 0.
         self.status = self.create_publisher(String, STATUS, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_service(ManageDevice, SERVICE, self.manage)
         self.create_subscription(GoalStatusArray, TASK, self.task_feedback,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.create_subscription(GoalStatusArray, WAYPOINT_TASK, self.waypoint_feedback,
+        self.create_subscription(TaskStatus, TASK_STATE, self.server_task_feedback,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.watch_type("flexiv_ros2_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
         self.watch_type("dobot_msgs_v4/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
@@ -84,6 +95,21 @@ class ManagerNode(Node):
         self.create_subscription(JointState, DOBOT_JOINT, self.dobot_joints, qos_profile_sensor_data)
         self.watch_type("rgi_gripper_interfaces/msg/State", TOOL_STATE, self.tool_feedback)
         self.create_timer(.25, self.poll)
+
+    def apply_machine_yaml(self, path, auto_start):
+        profiles, domain, skipped = load_machine_profile(path)
+        self.supervisor.replace(profiles)
+        names = ", ".join(sorted(profiles))
+        self.get_logger().info(f"Loaded {len(profiles)} devices from {path}: {names}")
+        if skipped:
+            self.get_logger().info(f"Skipped disabled devices: {', '.join(skipped)}")
+        if domain is not None and str(domain) != os.environ.get("ROS_DOMAIN_ID", "0"):
+            self.get_logger().warning(
+                f"Machine YAML ROS domain is {domain}; current ROS_DOMAIN_ID is "
+                f"{os.environ.get('ROS_DOMAIN_ID', '0')}")
+        if auto_start:
+            self.autostart_at = monotonic() + 1.5
+            self.get_logger().info("Configured drivers will start after ROS discovery")
 
     def watch_type(self, name, topic, callback, hint="source the legacy overlay for hardware status"):
         try:
@@ -130,8 +156,13 @@ class ManagerNode(Node):
     def task_feedback(self, message):
         self.task_idle = all(goal.status in (4, 5, 6) for goal in message.status_list)
 
-    def waypoint_feedback(self, message):
-        self.waypoint_idle = all(goal.status in (4, 5, 6) for goal in message.status_list)
+    def server_task_feedback(self, message):
+        self.server_task_idle = message.task_status in (0, 2, 3)
+
+    @staticmethod
+    def stop_signal(state):
+        process = getattr(state, "process", state)
+        return signal.SIGTERM if isinstance(process, TmuxProcess) else signal.SIGINT
 
     def may_stop(self, role):
         if slot(role)[0] == "camera":
@@ -140,9 +171,9 @@ class ManagerNode(Node):
         return bool(self.tasks_idle() and item and monotonic() - item[0] < 1.5 and item[1])
 
     def tasks_idle(self):
-        idle = self.task_idle is True if self.count_publishers(TASK) else True
-        waypoint_idle = self.waypoint_idle or not self.count_publishers(WAYPOINT_TASK)
-        return idle and waypoint_idle
+        if self.count_publishers(TASK_STATE):
+            return self.server_task_idle is True
+        return self.task_idle is True if self.count_publishers(TASK) else True
 
     def inspect_graph(self):
         graph = dict(self.get_topic_names_and_types())
@@ -176,6 +207,12 @@ class ManagerNode(Node):
         if monotonic() >= self.graph_due:
             self.inspect_graph()
             self.graph_due = monotonic() + 1.
+        if self.autostart_at is not None and monotonic() >= self.autostart_at:
+            self.autostart_at = None
+            self.inspect_graph()
+            for role, accepted, message in self.supervisor.autostart(self.external):
+                log = self.get_logger().info if accepted else self.get_logger().error
+                log(f"Autostart {role}: {message}")
         for role in self.supervisor.runtimes:
             self.supervisor.monitor(role, self.external.get(role, False), self.feedback.get(role))
         if self.control_worker.process and self.control_worker.process.poll() is not None:
@@ -189,31 +226,63 @@ class ManagerNode(Node):
         payload["control"] = {"running": self.control_worker.process is not None, "message": self.control_worker.detail}
         self.status.publish(String(data=json.dumps(payload)))
 
-    def start_control(self):
+    def start_control(self, role):
         existing = dict(self.get_service_names_and_types())
-        if any(name.endswith(("/arm_to_joint", "/tool_dahunn_ctrl")) for name in existing):
+        endpoints = {"arm_main": ("/arm_to_joint",), "tool_main": ("/tool_dahunn_ctrl",)}
+        if any(name.endswith(endpoints.get(role, ("/arm_to_joint", "/tool_dahunn_ctrl"))) for name in existing):
             return "Existing legacy control services detected"
         if self.control_worker.process:
             return "Legacy control services are starting"
-        if not any(self.supervisor.runtimes[role].state == "Ready" for role in ("arm_main", "tool_main")):
+        roles = (role,) if role else ("arm_main", "tool_main")
+        if not any(self.supervisor.runtimes[item].state == "Ready" for item in roles):
             raise ValueError("Start a managed robot or end effector and wait for feedback")
-        with (self.supervisor.logs / "control.log").open("w", encoding="utf-8") as log:
-            self.control_worker.process = subprocess.Popen(
-                ("ros2", "launch", "task_handle", "key_rgi_2.launch.py"), stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        if not self.tasks_idle():
+            raise ValueError("Wait for the current task to finish before starting control services")
+        self.control_worker.process, self.control_worker.log = self.supervisor.spawn(
+            "control", ("ros2", "launch", "task_handle", "key_rgi_2.launch.py"))
         self.control_worker.detail = "Legacy controls started; awaiting service discovery"
         return self.control_worker.detail
+
+    def shutdown_workcell(self):
+        if not self.shutting_down:
+            if not self.tasks_idle():
+                raise ValueError("Stop blocked: cancel the task and wait for its idle status")
+            blocked = [role for role, state in self.supervisor.runtimes.items()
+                       if state.process and state.state != "Stopping" and not self.may_stop(role)]
+            if blocked:
+                raise ValueError(f"Stop blocked: confirm stationary device feedback for {', '.join(blocked)}")
+            self.shutting_down = True
+            self.autostart_at = None
+            for role, state in self.supervisor.runtimes.items():
+                if state.state == "Stopping" and state.next_action == "restart":
+                    state.next_action, state.next_profile = "stopped", None
+                elif state.state == "Restarting":
+                    state.state, state.detail = "Stopped", "Restart canceled by workcell shutdown"
+                elif state.process and state.state != "Stopping":
+                    self.supervisor.stop(role)
+            if self.control_worker.process:
+                self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
+        if self.control_worker.process or any(state.process for state in self.supervisor.runtimes.values()):
+            return "stopping"
+        return "stopped"
 
     def manage(self, request, response):
         role, operation = request.device_id, request.operation
         try:
-            if operation == "control":
-                if self.arm_model() == "dobot_pulsa7":
+            if operation in ("session_status", "shutdown"):
+                if not self.session_token or request.model != self.session_token:
+                    raise ValueError("The Device Manager belongs to a different startup session")
+                message = (self.shutdown_workcell() if operation == "shutdown" else
+                           "stopping" if self.shutting_down else "ready")
+            elif getattr(self, "shutting_down", False) and operation in ("start", "restart", "control"):
+                raise ValueError("Workcell shutdown is in progress")
+            elif operation == "control":
+                if role != "tool_main" and self.arm_model() == "dobot_pulsa7":
                     if self.supervisor.runtimes["arm_main"].state not in ("Ready", "External"):
                         raise ValueError("Start the Pulsa7 driver and wait for feedback")
-                    message = "Pulsa7 motion uses the Dobot driver. Manual control stays in this window."
+                    message = "PULSA 7 commands use the Dobot driver."
                 else:
-                    message = self.start_control()
+                    message = self.start_control(role)
             elif operation == "import":
                 if len(request.configuration_json.encode()) > 60_000:
                     raise ValueError("Machine YAML exceeds 60 kB")
@@ -254,11 +323,11 @@ class ManagerNode(Node):
     def shutdown_drivers(self):
         for role, state in self.supervisor.runtimes.items():
             if state.process and self.may_stop(role):
-                self.supervisor.send(state, signal.SIGINT)
+                self.supervisor.send(state, self.stop_signal(state))
             elif state.process:
                 self.get_logger().warning(f"Leaving {role} running: stationary feedback not available")
         if self.control_worker.process:
-            self.supervisor.send(self.control_worker, signal.SIGINT)
+            self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
         self.lock.close()
 
 

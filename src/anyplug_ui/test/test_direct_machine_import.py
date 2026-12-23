@@ -15,7 +15,6 @@ class ManagedStub(QObject):
     manager_reply = pyqtSignal(str, str, bool, str)
     managed = True
     interactive = False
-    mode = "MANAGED"
     state = "Idle"
     owner = "—"
     profile = Workcell("test", ())

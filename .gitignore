@@ -27,3 +27,4 @@ htmlcov/
 !/.env.example
 /devices.local.json
 /manager.lock
+

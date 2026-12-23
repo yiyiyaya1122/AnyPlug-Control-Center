@@ -59,7 +59,9 @@ def validate(device_id, model, config):
     if model not in MODELS or slot(device_id)[0] != MODELS[model]["kind"]:
         raise ValueError("Model is incompatible with this device slot")
     schema = MODELS[model]["fields"]
-    extras = {"driver_options"} if model == "realsense_d405" else {"feedback_rate"} if model == "flexiv_rizon4" else set()
+    extras = ({"driver_options"} if model == "realsense_d405" else
+              {"feedback_rate"} if model == "flexiv_rizon4" else
+              {"robot_type"} if model == "dobot_pulsa7" else set())
     if not isinstance(config, dict) or set(config) - set(schema) - extras:
         raise ValueError("Unexpected configuration field")
     clean = {}
@@ -78,6 +80,11 @@ def validate(device_id, model, config):
         ):
             raise ValueError("Unsupported RealSense launch option")
         clean["driver_options"] = options
+    if model == "dobot_pulsa7":
+        robot_type = str(config.get("robot_type", "cr5")).strip()
+        if not re.fullmatch(r"[-_.A-Za-z0-9]+", robot_type):
+            raise ValueError("DOBOT robot_type contains unsupported characters")
+        clean["robot_type"] = robot_type
     for key, rule in schema.items():
         value = config.get(key, rule["default"])
         if rule["type"] == "string":
@@ -134,7 +141,7 @@ def joint_hold(position, velocity, count, previous):
 def command(role, profile):
     model, config = profile["model"], profile["configuration"]
     if model == "dobot_pulsa7":
-        return ("env", f"IP_address={config['address']}", "DOBOT_TYPE=cr5",
+        return ("env", f"IP_address={config['address']}", f"DOBOT_TYPE={config.get('robot_type', 'cr5')}",
                 "ros2", "launch", "dobot_bringup_v4", "dobot_bringup_ros2.launch.py",
                 f"auto_enable:={str(config.get('auto_enable', False)).lower()}")
     if model == "flexiv_rizon4":

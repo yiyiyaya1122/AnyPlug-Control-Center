@@ -75,7 +75,7 @@ def test_workcell_changes_joint_camera_tool_and_force_controls(system):
     window.navigate("End effector")
     assert tool.target.isHidden()
     assert backend.apply("mock_sim_fixture")
-    assert "SIM FIXTURE" in window.mode_chip.text()
+    assert window.profile_box.currentText() == "mock_sim_fixture"
     assert tool.open.text() == "Vacuum off"
     assert backend.command_tool("tool_main", 1)
     assert "100%" in tool.value.text()
@@ -136,11 +136,13 @@ def test_hold_jog_releases_and_control_conflict_rejects(system):
 
 def test_task_pause_stop_fault_and_force_updates(system):
     window, backend = system
-    QTest.mouseClick(window.start, Qt.LeftButton)
+    window.navigate("Tasks")
+    page = window.pages["Tasks"]
+    QTest.mouseClick(page.run, Qt.LeftButton)
     backend.tick(5)
     assert 0 < backend.step < len(STEPS)
     assert backend.force_history["ft_external"][-1][1][2] > 8.
-    QTest.mouseClick(window.pause, Qt.LeftButton)
+    QTest.mouseClick(page.pause, Qt.LeftButton)
     old = backend.elapsed
     backend.tick(1)
     assert backend.elapsed == old and backend.state == "Paused"
@@ -151,9 +153,9 @@ def test_task_pause_stop_fault_and_force_updates(system):
     for result in ("Offline", "Fault", "Stale"):
         assert backend.inject("arm_main", result)
         assert backend.state == "Fault"
-        assert not window.start.isEnabled()
+        assert not page.run.isEnabled()
         assert backend.inject("arm_main", "Online")
-        assert window.start.isEnabled()
+        assert page.run.isEnabled()
     assert backend.start()
     backend.tick(8)
     assert backend.cycles == 1 and backend.state == "Ready"

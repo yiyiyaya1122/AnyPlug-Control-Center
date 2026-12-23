@@ -1,0 +1,25 @@
+#### Request ####
+
+std_msgs/Header header  # stamp: time. frame_id: behavior tree name
+string robot_id
+string task_uuid
+string type
+string color
+string platform
+int16 socket_index
+float32 depth
+
+---
+#### Result ####
+string robot_id
+bool success
+string message
+float32 task_exec_time
+string dataranger_url
+bool release
+
+---
+#### Feedback ####
+string robot_id
+int32 step_index
+string message

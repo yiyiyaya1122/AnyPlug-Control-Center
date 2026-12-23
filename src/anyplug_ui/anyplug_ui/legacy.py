@@ -1,10 +1,12 @@
 """Adapter to the installed AnyPlug ROS 2 stack. No vendor SDK is loaded."""
 from collections import deque
-from dataclasses import dataclass
 from math import degrees, isfinite, pi, sqrt
 import json
+import os
+from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
+from uuid import uuid4
 
 from PyQt5.QtCore import QTimer, pyqtSignal
 
@@ -13,10 +15,10 @@ from .backend import ArmReadback, Backend, Device, Workcell, device
 SITE_CAMERAS = ("cam_0", "cam_1", "cam_3", "cam_4", "camera_berxel")
 IMAGE = "sensor_msgs/msg/Image"
 COMPRESSED = "sensor_msgs/msg/CompressedImage"
-STATUS_TOPIC = "/task_action_server/_action/status"
-WAYPOINT_ACTION = "/anyplug/waypoint_task"
-WAYPOINT_STATUS = WAYPOINT_ACTION + "/_action/status"
-WAYPOINT_CATALOG = "/anyplug/waypoint_catalog"
+TASK_ACTION = "/task_action_server"
+STATUS_TOPIC = TASK_ACTION + "/_action/status"
+TASK_STATE = "/task_status"
+TASK_CATALOG = "/anyplug/task_catalog"
 RGI_CMD = "/rgi_gripper_rot_driver/end_tool_dahuan_cmd"
 TERMINAL_GOALS = {4, 5, 6}
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
@@ -59,6 +61,18 @@ FLEXIV_MODES = {"cartesian_tracking": "cartesian_tracking", "joint_impedance_tra
                 "primitive_execution": "primitive_execution", "force_hybrid": "force_control"}
 PULSA_POSE_SERVICE = ("/dobot_bringup_ros2/srv/GetPose", "dobot_msgs_v4/srv/GetPose")
 PULSA_LIMITS_DEG = ((-180., 180.), (-165., 165.), (-160., 160.), (-200., 200.), (-360., 360.), (-360., 360.))
+
+
+def site_machine_profiles():
+    try:
+        from anyplug_device_manager.machine_profile import load_machine_profile, machine_yaml_path
+        path = machine_yaml_path()
+        if not path.is_file():
+            return {}
+        profiles, _, _ = load_machine_profile(path)
+        return profiles
+    except (ImportError, OSError, ValueError):
+        return {}
 
 
 def discover_services(services, arm_model):
@@ -220,7 +234,7 @@ def command_payload(key, entry):
     return values
 
 
-def allowed(key, controls, manual, task_status, readbacks):
+def allowed(key, controls, task_status, readbacks):
     """Client-side gating complements the original controller safety checks."""
     if not controls:
         return False
@@ -229,7 +243,7 @@ def allowed(key, controls, manual, task_status, readbacks):
     if key == "rgi_stop":
         tool = readbacks.get("tool")
         return bool(tool and monotonic() - tool[0] < 1.5 and tool[1][2])
-    if not manual or task_status != "idle":
+    if task_status != "idle":
         return False
     now = monotonic()
     def read(name):
@@ -250,15 +264,6 @@ def allowed(key, controls, manual, task_status, readbacks):
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
 
 
-@dataclass(frozen=True)
-class WaypointTask:
-    id: str
-    title: str
-    description: str
-    steps: tuple
-    base_speeds: tuple
-
-
 class LegacyBackend(Backend):
     """One ROS worker, one selected camera subscription and bounded telemetry mailboxes."""
     legacy = True
@@ -268,7 +273,7 @@ class LegacyBackend(Backend):
         super().__init__()
         self.controls = controls
         self.managed = managed
-        self.mode = "MANAGED" if managed else "LEGACY · MANUAL" if controls else "LEGACY · PREVIEW"
+        self.mode = "MANAGED" if managed else "LEGACY · CONTROL" if controls else "LEGACY · PREVIEW"
         self.manager_snapshot = {}
         self.manager_time = None
         self.manager_request = deque(maxlen=1)
@@ -277,18 +282,18 @@ class LegacyBackend(Backend):
         self.manager_deadline = 0.
         self.manager_sequence = 0
         self.manager_active = None
-        self.owner = "View only"
-        self.manual = False
+        self.control_role = None
+        self.control_requested = False
+        self.control_setup_message = ""
         self.task_status = "unknown"
-        self.waypoint_active = False
-        self.waypoint_request = deque(maxlen=1)
-        self.waypoint_cancel = Event()
-        self.waypoint_message = "Waiting for waypoint executor"
-        self.waypoint_step = 0
-        self.waypoint_task_id = None
-        self.task_sample = None
+        self.task_status_source = None
+        self.task_active = False
+        self.task_request = deque(maxlen=1)
+        self.task_cancel = Event()
+        self.task_message = ""
         self.endpoints = set()
         self.pending = False
+        self.stop_pending = False
         self.readbacks = {}
         self.camera_sources = camera_topics({})
         self.selected_stream = None
@@ -306,6 +311,7 @@ class LegacyBackend(Backend):
         self.tool_axes = {}
         self.joint_rates = {}
         self.versions = {}
+        self.site_profiles = site_machine_profiles()
         self.profile = self.make_profile()
         self.timer = QTimer(self, interval=90)
         self.timer.timeout.connect(self.receive)
@@ -316,7 +322,12 @@ class LegacyBackend(Backend):
     def make_profile(self):
         models = {d["id"]: (d.get("active") or d.get("saved") or {}).get("model")
                   for d in self.manager_snapshot.get("devices", [])}
-        camera_roles = tuple(d["id"] for d in self.manager_snapshot.get("devices", []) if d["kind"] == "camera") or SITE_CAMERAS
+        if not models:
+            models = {role: spec["model"] for role, spec in self.site_profiles.items()}
+        camera_roles = tuple(d["id"] for d in self.manager_snapshot.get("devices", []) if d["kind"] == "camera")
+        if not camera_roles:
+            camera_roles = tuple(role for role, spec in self.site_profiles.items()
+                                 if spec["model"] in ("realsense_d405", "berxel_100e")) or SITE_CAMERAS
         cameras = tuple(device(role, "camera", "100E" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else f"D405 · {role}",
                                "Berxel" if (models.get(role) or ("berxel_100e" if role == "camera_berxel" else "")) == "berxel_100e" else "RealSense",
                                *("depth" if name == "Depth" else "rgb" for name in streams))
@@ -324,7 +335,7 @@ class LegacyBackend(Backend):
         arm_model = models.get(ARM) or "flexiv_rizon4"
         arm = (Device(ARM, "arm", PULSA, "DOBOT", "ROS 2", PULSA_JOINTS) if arm_model == PULSA else
                Device(ARM, "arm", "flexiv_rizon4", "Flexiv", "ROS 2", JOINTS))
-        return Workcell("all-in-one · managed" if self.managed else "all-in-one · legacy", (
+        return Workcell("all-in-one", (
             arm,
             Device(TOOL, "tool", "RGI", "DH Robotics", "ROS 2",
                    capabilities=(("linear_axis", "Supported"), ("rotation_axis", "Supported"))),
@@ -353,6 +364,8 @@ class LegacyBackend(Backend):
             self.manager_active = None
             self.manager_busy = False
             self.log("INFO" if ok else "WARNING", role, operation, message)
+            if operation == "control" and role == self.control_role:
+                self.control_setup_message = message
             self.manager_reply.emit(role, operation, ok, message)
         if self.manager_busy and monotonic() > self.manager_deadline:
             _, role, operation = self.manager_active
@@ -360,25 +373,24 @@ class LegacyBackend(Backend):
             self.manager_busy = False
             message = "Device Manager did not respond. Check the current device state before retrying."
             self.log("WARNING", role, operation, message)
+            if operation == "control" and role == self.control_role:
+                self.control_setup_message = message
             self.manager_reply.emit(role, operation, False, message)
 
         graph = new("graph")
         if graph:
-            sources, endpoints, has_task = graph[1]
+            sources, endpoints, self.task_status_source = graph[1]
             self.endpoints = endpoints
-            self.task_status = "unknown" if has_task and self.task_sample is None else (
-                self.task_sample if has_task else "idle"
-            )
             if sources != self.camera_sources:
                 self.camera_sources = sources
                 self.profile = self.make_profile()
                 self.inventory_changed.emit()
 
-        task = new("task")
-        if task:
-            self.task_sample = self.task_status = task[1]
-        if (self.task_status == "busy" or self.waypoint_busy()) and self.manual:
-            self.arm_manual(False)
+        if self.task_status_source:
+            self.task_status = self.incoming.get(self.task_status_source, (None, "unknown"))[1]
+        elif "graph" in self.versions:
+            self.task_status = "idle"
+        self.prepare_control_services()
 
         for name in ("joint", "tcp", "cabinet", "tool", "mode", "dobot_dashboard", "dobot_mode",
                      "flexiv_wrench", "dobot_wrench", "flexiv_cabinet",
@@ -393,11 +405,12 @@ class LegacyBackend(Backend):
             self.log("ERROR", "workcell", "ROS", error[1])
         while self.results:
             key, success, message = self.results.popleft()
-            if key not in ("stop", "rgi_stop"):
+            if key == "stop":
+                self.stop_pending = False
+            elif key != "rgi_stop":
                 self.pending = False
             if key in ("delta", "pulsa_joints") and not success and self.arm_model() == PULSA:
                 self.pulsa_motion_error = message
-                self.arm_manual(False)
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · {message}"
             self.log("INFO" if success else "WARNING", "workcell", key, message)
@@ -491,7 +504,7 @@ class LegacyBackend(Backend):
         finder = getattr(self, "managed_device", None)
         device = finder(ARM) if finder else None
         profile = (device or {}).get("active") or (device or {}).get("saved") or {}
-        return profile.get("model") or "flexiv_rizon4"
+        return profile.get("model") or self.site_profiles.get(ARM, {}).get("model") or "flexiv_rizon4"
 
     def _ros_arm_model(self):
         item = self.incoming.get("manager")
@@ -499,14 +512,14 @@ class LegacyBackend(Backend):
             return self.arm_model()
         device = next((entry for entry in item[1].get("devices", []) if entry["id"] == ARM), None)
         profile = (device or {}).get("active") or (device or {}).get("saved") or {}
-        return profile.get("model") or "flexiv_rizon4"
+        return profile.get("model") or self.site_profiles.get(ARM, {}).get("model") or "flexiv_rizon4"
 
     def arm_control_reason(self):
         pulsa = LegacyBackend.arm_model(self) == PULSA
         if pulsa:
             mode = LegacyBackend.pulsa_mode(self)
             if mode == 9:
-                return "Pulsa7 reports an alarm. Resolve its cause, then use Clear alarm with Manual control."
+                return "Pulsa7 reports an alarm. Resolve its cause, then use Clear alarm."
             dashboard = self.readbacks.get("dobot_dashboard")
             if dashboard and monotonic() - dashboard[0] < 1.5 and not dashboard[1]:
                 return "Pulsa7 control not ready. Confirm TCP/IP remote mode and check Driver logs (port 29999)."
@@ -518,22 +531,22 @@ class LegacyBackend(Backend):
         if cabinet[1][0]:
             return "Hardware E-stop active. Check the physical safety circuit."
         if not cabinet[1][1]:
-            return (("Pulsa7 is disabled. Use Enable robot with Manual control." if mode == 4 else
+            return (("Pulsa7 is disabled. Use Enable robot." if mode == 4 else
                      "Pulsa7 requires enabled, idle feedback before jogging.") if pulsa else
                     "Flexiv is disabled. Follow the site enable procedure and check the driver's auto-enable setting.")
         if not self.controls:
-            return "Read-only session. Open the managed launcher with controls:=true."
+            return "Read-only session. Start Control Center with ./help/start.sh."
         if self.task_status != "idle":
             return "Automatic task active or idle state unknown."
-        if not self.manual:
-            return "Enable Manual control after confirming on-site authorization."
+        if self.task_busy():
+            return "Waypoint task active."
         motion = {"delta", "pulsa_joints"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
         if not self.endpoints & motion:
             if pulsa:
                 return "Pulsa7 RelMovLUser is unavailable. Check the Dobot driver log."
             control = self.manager_snapshot.get("control", {})
             message = control.get("message") if control.get("running") else None
-            return message or "Motion services unavailable. Check task_handle and Driver logs."
+            return message or self.control_setup_message or "Motion services unavailable. Check task_handle and Driver logs."
         if self.pending:
             return "Waiting for a legacy service reply."
         return ("Commands go to Pulsa7. Base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
@@ -572,45 +585,57 @@ class LegacyBackend(Backend):
         wrench = fresh(self.readbacks, "flexiv_wrench", now) or ()
         return ArmReadback(FLEXIV_MODES.get(raw.lower(), "unreported"), status, raw, wrench, "Controller feedback")
 
-    def waypoint_busy(self):
-        external = self.incoming.get("waypoint_busy")
-        return self.waypoint_active or bool(external and external[1])
+    def task_busy(self):
+        return self.task_active or self.task_status == "busy"
 
-    def waypoint_catalog(self):
-        item = self.incoming.get("waypoint_catalog")
-        return item[1] if item else ()
+    def task_available(self):
+        item = self.incoming.get("task_available")
+        return bool(item and item[1])
 
-    def waypoint_ready(self):
-        device = self.managed_device(ARM)
-        cabinet = self.readbacks.get("cabinet")
-        available = self.incoming.get("waypoint_available")
-        return bool(self.controls and self.managed and self.manager_connected() and device
-                    and device["state"] in ("Ready", "External") and self.arm_model() == PULSA
-                    and self.task_status == "idle" and not self.waypoint_busy()
-                    and not self.manual and not self.pending and available and available[1]
-                    and cabinet and monotonic() - cabinet[0] < 1.5 and cabinet[1] == (False, True))
+    def task_catalog(self):
+        item = self.incoming.get("task_catalog")
+        return item[1] if self.task_available() and item else ()
 
-    def start_waypoints(self, task_id, speed, waypoint=0):
-        if not self.waypoint_ready() or not any(task.id == task_id for task in self.waypoint_catalog()):
+    def task_ready(self):
+        return (self.controls and self.task_available() and self.task_status == "idle"
+                and not self.task_active and not self.pending and not self.stop_pending)
+
+    def start_task(self, task_id):
+        if not self.task_ready() or task_id not in self.task_catalog():
             return False
-        self.waypoint_active = True
-        self.waypoint_step = 0
-        self.waypoint_message = "Submitting waypoint run"
-        self.waypoint_task_id = task_id
-        self.waypoint_request.append((task_id, speed, waypoint))
+        self.task_active = True
+        self.task_message = f"Submitting {task_id}"
+        self.task_request.append(task_id)
         self.changed.emit()
         return True
 
-    def stop_waypoints(self):
-        if self.waypoint_busy():
-            self.waypoint_cancel.set()
+    def cancel_task(self):
+        if self.controls and self.task_busy():
+            self.task_cancel.set()
 
-    def arm_manual(self, enabled):
-        self.manual = bool(enabled and self.controls and self.task_status == "idle" and not self.waypoint_busy())
-        if self.manual:
-            self.pulsa_motion_error = ""
-        self.owner = "Manual (legacy)" if self.manual else "View only"
-        self.changed.emit()
+    def set_control_page(self, page):
+        role = {"Robot": ARM, "End effector": TOOL}.get(page)
+        if self.control_role != role:
+            self.control_role = role
+            self.control_requested = False
+            self.control_setup_message = ""
+
+    def prepare_control_services(self):
+        role = self.control_role
+        if not (role and self.controls and self.managed and self.manager_connected()):
+            return
+        device = self.managed_device(role)
+        if not device or device["state"] != "Ready":
+            self.control_requested = False
+            return
+        if role == ARM and self.arm_model() == PULSA:
+            return
+        endpoint = "joint" if role == ARM else "rgi"
+        if (self.control_requested or endpoint in self.endpoints or self.manager_busy
+                or self.task_status != "idle" or self.task_busy()
+                or self.manager_snapshot.get("control", {}).get("running")):
+            return
+        self.control_requested = self.request_manager(role, "control")
 
     def ready(self, key):
         if key in PULSA_MAINTENANCE and self.arm_model() != PULSA:
@@ -621,13 +646,13 @@ class LegacyBackend(Backend):
             self.manager_connected() and device is not None and device["state"] in ("Ready", "External")
         )
         return managed_ok and key in self.endpoints and (key in ("stop", "rgi_stop") or
-                (not self.pending and not self.waypoint_busy())) and allowed(
-            key, self.controls, self.manual, self.task_status, self.readbacks
+                (not self.pending and not self.stop_pending and not self.task_busy())) and allowed(
+            key, self.controls, self.task_status, self.readbacks
         )
 
     def execute(self, key, entry=None):
         if not self.ready(key):
-            self.log("WARNING", "workcell", key, "Legacy service, fresh feedback or manual control unavailable")
+            self.log("WARNING", "workcell", key, "Command blocked: check device readiness, feedback and task status")
             return False
         if key == "rgi_stop":
             self.rgi_stop_requested.set()
@@ -638,14 +663,16 @@ class LegacyBackend(Backend):
             self.log("WARNING", "workcell", key, str(error))
             return False
         if key == "stop":
-            self.stop_waypoints()
+            self.cancel_task()
             if self.command_mailbox:
                 self.command_mailbox.clear()
                 self.pending = False
+            self.stop_pending = True
             self.stop_requested.set()
-            self.arm_manual(False)
         else:
             self.pending = True
+            if key in ("delta", "pulsa_joints"):
+                self.pulsa_motion_error = ""
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · waiting for controller reply"
             self.command_mailbox.append((key, payload))
@@ -753,65 +780,68 @@ class LegacyBackend(Backend):
             subscribe("mode", "std_msgs/msg/String", "/robot/status_mode", lambda m: flexiv_only(m.data))
             subscribe("tool", "rgi_gripper_interfaces/msg/State", "/rgi_gripper_rot_driver/end_tool_dahuan_state_all",
                       lambda m: (m.pos, m.rot_deg, m.ready, m.alarm))
+            task_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             node.create_subscription(GoalStatusArray, STATUS_TOPIC,
-                                     lambda m: record("task", "busy" if any(
+                                     lambda m: record("task_action_state", "busy" if any(
                                          goal.status not in TERMINAL_GOALS for goal in m.status_list) else "idle"),
-                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+                                     task_qos)
+            from anyplug_interfaces.msg import TaskStatus
+            node.create_subscription(TaskStatus, TASK_STATE,
+                                     lambda m: record("task_server_state", "idle" if m.task_status in (0, 2, 3)
+                                                      else "busy"), task_qos)
+
+            def task_source():
+                if node.count_publishers(TASK_STATE):
+                    return "task_server_state"
+                return "task_action_state" if node.count_publishers(STATUS_TOPIC) else None
+
+            def ros_task_status():
+                source = task_source()
+                return self.incoming.get(source, (None, "unknown"))[1] if source else "idle"
+
             manager_client = None
-            waypoint_client = None
-            waypoint_handle = None
+            task_client = None
+            task_handle = None
             if self.managed:
-                from anyplug_interfaces.action import RunWaypoints
-                from anyplug_interfaces.msg import WaypointCatalog
+                from anyplug_interfaces.action import DoTask
+                from anyplug_interfaces.msg import TaskCatalog
                 from rclpy.action import ActionClient
 
-                waypoint_client = ActionClient(node, RunWaypoints, WAYPOINT_ACTION)
-                cancel_client = node.create_client(CancelGoal, WAYPOINT_ACTION + "/_action/cancel_goal")
-                node.create_subscription(
-                    GoalStatusArray, WAYPOINT_STATUS,
-                    lambda msg: record("waypoint_busy", any(
-                        entry.status not in TERMINAL_GOALS for entry in msg.status_list)),
-                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
-                )
+                task_client = ActionClient(node, DoTask, TASK_ACTION)
+                cancel_client = node.create_client(CancelGoal, TASK_ACTION + "/_action/cancel_goal")
+                node.create_subscription(TaskCatalog, TASK_CATALOG,
+                                         lambda m: record("task_catalog", tuple(m.task_ids)), task_qos)
 
-                def receive_catalog(message):
-                    record("waypoint_catalog", tuple(
-                        WaypointTask(task.id, task.title, task.description, tuple(task.steps), tuple(task.base_speeds))
-                        for task in message.tasks
-                    ))
+                def task_finished(message):
+                    nonlocal task_handle
+                    self.task_message = message
+                    self.task_active = False
+                    self.task_cancel.clear()
+                    task_handle = None
 
-                node.create_subscription(WaypointCatalog, WAYPOINT_CATALOG, receive_catalog,
-                                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-
-                def waypoint_finished(message):
-                    nonlocal waypoint_handle
-                    self.waypoint_message = message
-                    self.waypoint_active = False
-                    self.waypoint_cancel.clear()
-                    waypoint_handle = None
-
-                def waypoint_update(message):
+                def task_update(message):
                     update = message.feedback
-                    self.waypoint_step = update.waypoint
-                    self.waypoint_message = f"{update.name} · {update.state}"
+                    prefix = f"Step {update.step_index} · " if update.step_index >= 0 else ""
+                    self.task_message = prefix + update.message
 
-                def waypoint_result(future):
+                def task_result(future):
                     try:
-                        waypoint_finished(future.result().result.message)
+                        result = future.result().result
+                        task_finished(result.message)
                     except Exception as error:
-                        waypoint_finished(str(error))
+                        task_finished(str(error))
 
-                def waypoint_accepted(future):
-                    nonlocal waypoint_handle
+                def task_accepted(future):
+                    nonlocal task_handle
                     try:
                         handle = future.result()
                         if not handle.accepted:
-                            waypoint_finished("Run rejected. Check control mode and idle feedback.")
+                            task_finished("Task rejected. Check the task catalog and current execution state.")
                             return
-                        waypoint_handle = handle
-                        handle.get_result_async().add_done_callback(waypoint_result)
+                        task_handle = handle
+                        handle.get_result_async().add_done_callback(task_result)
                     except Exception as error:
-                        waypoint_finished(str(error))
+                        task_finished(str(error))
 
                 from anyplug_interfaces.srv import ManageDevice
                 manager_client = node.create_client(ManageDevice, "/anyplug/device_manager/manage")
@@ -850,35 +880,35 @@ class LegacyBackend(Backend):
                             manager_client.call_async(request).add_done_callback(received)
                         else:
                             self.manager_results.append((sequence, role, op, False, "Device Manager service is unavailable"))
-                if waypoint_client is not None:
+                if task_client is not None:
                     try:
-                        task_id, speed, waypoint = self.waypoint_request.popleft()
+                        task_id = self.task_request.popleft()
                     except IndexError:
                         pass
                     else:
-                        if waypoint_client.server_is_ready() and not self.manual and not self.pending:
-                            request = RunWaypoints.Goal(task_id=task_id, speed_percent=speed, waypoint=waypoint,
-                                                        single_step=bool(waypoint))
-                            waypoint_client.send_goal_async(
-                                request, feedback_callback=waypoint_update).add_done_callback(waypoint_accepted)
+                        if self.task_cancel.is_set():
+                            task_finished("Canceled before submission")
+                        elif (task_client.server_is_ready() and not self.pending and not self.stop_pending
+                              and ros_task_status() == "idle"):
+                            request = DoTask.Goal(task_uuid=str(uuid4()))
+                            request.header.frame_id = task_id
+                            request.header.stamp = node.get_clock().now().to_msg()
+                            task_client.send_goal_async(
+                                request, feedback_callback=task_update).add_done_callback(task_accepted)
                         else:
-                            waypoint_finished("Waypoint executor unavailable")
-                    active_status = self.incoming.get("waypoint_busy")
-                    if self.waypoint_cancel.is_set() and (waypoint_handle is not None or
-                                                         (active_status and active_status[1])):
+                            task_finished("Task server unavailable or another command is active")
+                    if self.task_cancel.is_set() and (task_handle is not None or ros_task_status() == "busy"):
                         if cancel_client.service_is_ready():
-                            self.waypoint_cancel.clear()
+                            self.task_cancel.clear()
                             cancel_client.call_async(CancelGoal.Request())
                 if now >= graph_due:
-                    if waypoint_client is not None:
-                        executor_ready = waypoint_client.server_is_ready()
-                        record("waypoint_available", executor_ready)
-                        if not executor_ready and not node.count_publishers(WAYPOINT_CATALOG):
-                            record("waypoint_catalog", ())
-                        if not node.count_publishers(WAYPOINT_STATUS):
-                            record("waypoint_busy", False)
-                            if self.waypoint_active and not executor_ready:
-                                waypoint_finished("Waypoint executor disconnected. Verify arm state.")
+                    if task_client is not None:
+                        available_task_server = task_client.server_is_ready()
+                        record("task_available", available_task_server)
+                        if not available_task_server and not node.count_publishers(TASK_CATALOG):
+                            record("task_catalog", ())
+                            if self.task_active:
+                                task_finished("Task server disconnected. Verify device state.")
 
                     profile = self.incoming.get("manager")
                     roles = tuple(d["id"] for d in profile[1].get("devices", []) if d["kind"] == "camera") if profile else SITE_CAMERAS
@@ -890,7 +920,7 @@ class LegacyBackend(Backend):
                     keys = set(available)
                     if rgi_stop_pub is not None and rgi_stop_pub.get_subscription_count() > 0:
                         keys.add("rgi_stop")
-                    record("graph", (sources, keys, bool(node.count_publishers(STATUS_TOPIC))))
+                    record("graph", (sources, keys, task_source()))
                     graph_due = now + .7
 
                 selection = self.selected_stream
@@ -912,7 +942,7 @@ class LegacyBackend(Backend):
                 if self.rgi_stop_requested.is_set():
                     self.rgi_stop_requested.clear()
                     if (rgi_stop_pub and rgi_stop_pub.get_subscription_count() > 0
-                            and allowed("rgi_stop", self.controls, self.manual, "unknown", self.incoming)):
+                            and allowed("rgi_stop", self.controls, "unknown", self.incoming)):
                         rgi_stop_pub.publish(Int32MultiArray(data=list(axis_target("stop_rotation", 0))))
                         record("result", ("rgi_stop", True, "Stop sent to RGI driver; check rotation feedback"))
                     else:
@@ -936,7 +966,7 @@ class LegacyBackend(Backend):
                         pose_call, pose_due = None, now + 4.
                 elif (self.robot_state_visible and has_pose_service and now >= pose_due
                       and self._ros_arm_model() == PULSA and self.task_status == "idle"
-                      and not self.pending and not self.waypoint_busy()
+                      and not self.pending and not self.task_busy()
                       and fresh(self.incoming, "dobot_dashboard", now) is True
                       and fresh(self.incoming, "dobot_mode", now) in (4, 5)
                       and fresh(self.incoming, "pulsa_feedback_flange", now) is None):
@@ -954,9 +984,7 @@ class LegacyBackend(Backend):
                     key, payload = self.command_mailbox.popleft()
                 except IndexError:
                     continue
-                has_task = bool(node.count_publishers(STATUS_TOPIC))
-                task = self.incoming.get("task")
-                status = (task[1] if task else "unknown") if has_task else "idle"
+                status = ros_task_status()
                 item = self.incoming.get("manager")
                 role = TOOL if key in ("rgi", "tool_init", "tool_clear") else ARM
                 managed_ok = not self.managed or (
@@ -965,8 +993,8 @@ class LegacyBackend(Backend):
                         for d in item[1].get("devices", []))
                 )
                 model_ok = key not in PULSA_MAINTENANCE or self._ros_arm_model() == PULSA
-                if managed_ok and model_ok and not self.waypoint_busy() and allowed(
-                        key, self.controls, self.manual, status, self.incoming):
+                if managed_ok and model_ok and not self.stop_pending and not self.task_busy() and allowed(
+                        key, self.controls, status, self.incoming):
                     self.request(node, clients, get_service, available, record, key, payload)
                 else:
                     record("result", (key, False, "Readiness changed before dispatch"))
@@ -1069,12 +1097,14 @@ class LegacyBackend(Backend):
                 req.position_tolerance, req.rotation_tolerance = 10, 2
             reply_future = client.call_async(req)
             timer = None
-            if key in PULSA_MAINTENANCE:
+            if key == "stop" or key in PULSA_MAINTENANCE:
                 def expired():
                     if not reply_future.done():
                         client.remove_pending_request(reply_future)
                         node.destroy_timer(timer)
-                        record("result", (key, False, "No controller reply. Check the reported mode before retrying."))
+                        detail = ("No stop acknowledgement. Check robot feedback." if key == "stop" else
+                                  "No controller reply. Check the reported mode before retrying.")
+                        record("result", (key, False, detail))
 
                 timer = node.create_timer(3., expired)
 
@@ -1103,7 +1133,6 @@ class LegacyBackend(Backend):
 
     def close(self):
         self.timer.stop()
-        self.manual = False
         self.command_mailbox.clear()
         self.stop_worker.set()
         self.thread.join(timeout=1)

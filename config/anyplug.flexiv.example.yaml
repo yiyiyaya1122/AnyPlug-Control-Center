@@ -1,0 +1,30 @@
+# Template for a Flexiv station. Copy to the site file on each industrial PC:
+#   mkdir -p ~/.ros/plugconfig
+#   cp config/anyplug.flexiv.example.yaml ~/.ros/plugconfig/anyplug.machine.yaml
+# Then edit serial numbers, ports and camera options for that machine.
+# The site file is outside this repository and is not tracked by git.
+
+flexiv:
+  feedback_rate: 40.0
+  robot_sn: Rizon4-063799
+  auto_enable: true
+
+rgi_gripper:
+  port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG02Q5NT-if00-port0
+
+cameras:
+- camera_name: cam_0
+  serial_no: _218622277940
+  depth_module.depth_profile: 640x480x30
+  depth_module.color_profile: 640x480x30
+  rgb_camera.color_profile: 640x480x30
+  enable_depth: 'false'
+  enable_color: 'true'
+  depth_module.enable_auto_exposure: 'false'
+  depth_module.exposure: '10000'
+  rgb_camera.enable_auto_exposure: 'false'
+  align_depth.enable: 'true'
+  enable_sync: 'false'
+  initial_reset: 'false'
+  wait_for_device_timeout: '30.'
+  enable: 'true'

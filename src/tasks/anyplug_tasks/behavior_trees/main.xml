@@ -1,0 +1,8 @@
+<root BTCPP_format="4" main_tree_to_execute="Main">
+  <BehaviorTree ID="Main">
+    <Sequence>
+      <LogMessage message="AnyPlug behavior tree framework is running"/>
+      <AlwaysSuccess/>
+    </Sequence>
+  </BehaviorTree>
+</root>

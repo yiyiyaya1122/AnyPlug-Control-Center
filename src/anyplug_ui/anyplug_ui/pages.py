@@ -1,3 +1,4 @@
+import os
 from math import degrees, isfinite
 from pathlib import Path
 
@@ -22,6 +23,15 @@ from .widgets import (
 
 KIND_PAGE = {"arm": "Robot", "tool": "End effector", "camera": "Cameras",
              "force": "Force / Torque", "conveyor": "Conveyor", "plc": "Diagnostics"}
+
+
+def default_machine_yaml():
+    try:
+        from anyplug_device_manager.machine_profile import machine_yaml_path
+        return str(machine_yaml_path())
+    except ImportError:
+        configured = os.environ.get("ANYPLUG_MACHINE_YAML", "").strip()
+        return configured or str(Path.home() / ".ros/plugconfig/anyplug.machine.yaml")
 MODEL_LABELS = {"flexiv_rizon4": "Rizon 4", "dobot_pulsa7": "PULSA 7", "Estimated TCP wrench": "Estimated wrench"}
 
 
@@ -382,7 +392,7 @@ class LegacyArmPanel(QWidget):
         for panel in self.model_panels.values():
             panel.setVisible(False)
             layout.addWidget(panel)
-        layout.addWidget(control("stop", "Robot stop"))
+        layout.addWidget(control("stop", "Stop robot"))
         self.info = label("", "muted", wrap=True)
         layout.addWidget(self.info)
         layout.addStretch()
@@ -419,7 +429,7 @@ class LegacyArmPanel(QWidget):
 
 class Robot(DevicePage):
     def __init__(self, backend, models):
-        super().__init__(backend, "Robot", "Joint feedback, flange pose and manual control", "arm")
+        super().__init__(backend, "Robot", "Joint feedback, flange pose and motion control", "arm")
         self.scene = RobotScene(models)
         self.state_panel = RobotStatePanel(backend)
         state = panel("Robot State", self.state_panel)
@@ -586,7 +596,8 @@ class Tool(DevicePage):
             self.value.setText("Readback unavailable")
             self.motion.setValue(0)
         else:
-            self.value.setText(f"{value:.0%}  ·  Mock command state")
+            suffix = "  ·  Mock command state" if b.interactive else ""
+            self.value.setText(f"{value:.0%}{suffix}")
             self.motion.setValue(round(value*100))
         axes = b.tool_axes.get(d.role) if d else None
         dual = bool(d and b.supports(d.role, "linear_axis") and b.supports(d.role, "rotation_axis"))
@@ -614,9 +625,12 @@ class Tool(DevicePage):
         for widget in (self.target, self.apply_):
             widget.setVisible(bool(d and not dual and b.supports(d.role, "electric")))
             widget.setEnabled(active)
-        self.reason.setText("Legacy control requires manual ownership and ready feedback" if legacy and not axis_ready
-                            else "Legacy service feedback appears in the event log" if legacy
-                            else "Mock tool commands" if active else "Control unavailable")
+        if legacy:
+            detail = (getattr(b, "control_setup_message", "") if getattr(b, "control_role", None) == "tool_main" else "")
+            self.reason.setText("See the event log for command results" if axis_ready else
+                                detail or "Tool control requires fresh feedback, a ready service and an idle task")
+        else:
+            self.reason.setText("Mock tool commands" if active else "Control unavailable")
 
 
 class Cameras(DevicePage):
@@ -714,9 +728,10 @@ class Conveyor(DevicePage):
         self.run = action("Run Mock line", lambda: self.command(True), "primary")
         self.stop = action("Stop line", lambda: self.command(False))
         self.readback = table(("Signal", "Value"))
+        controls = wrap(column(label("Speed target", "caption"), self.speed, row(self.run, self.stop)))
+        controls.setVisible(backend.interactive)
         self.put(split(Qt.Horizontal, panel("Synchronized workcell", self.scene, scene_tools(self.scene)),
-                       panel("Line controls", wrap(column(label("Speed target", "caption"), self.speed,
-                                                        row(self.run, self.stop), self.readback))),
+                       panel("Line controls" if backend.interactive else "Line status", wrap(column(controls, self.readback))),
                        sizes=[700, 330]))
         self.wire()
 
@@ -745,128 +760,86 @@ class Conveyor(DevicePage):
         ])
 
 
-class WaypointPanel(QWidget):
+class TaskPanel(QWidget):
     def __init__(self, backend):
         super().__init__()
         self.backend = backend
-        self.catalog = ()
-        self.display_key = None
-        self.details_task = None
+        self.catalog = None
         self.selector = QComboBox()
-        self.target = QComboBox()
-        self.description = label("", "muted", wrap=True)
-        self.speed = QSpinBox()
-        self.speed.setRange(1, 100)
-        self.speed.setValue(50)
-        self.speed.setSuffix(" %")
-        self.preview = table(("Step", "Configured v", "Command v", "State"))
         self.info = label("", "muted", wrap=True)
-        self.run = action("Start task", lambda: self.start(0), "primary")
-        self.step = action("Run one point", lambda: self.start(self.target.currentData()))
-        self.cancel = action("Cancel task", backend.stop_waypoints, "stop")
-        controls = wrap(column(
-            label("Behavior tree", "caption"), self.selector, self.description,
-            wrap(row(label("Run speed multiplier", "caption"), self.speed, None)),
-            wrap(row(self.run, self.cancel, None)),
-            label("Single waypoint", "caption"), self.target, self.step, None,
-        ))
-        status = wrap(column(self.preview, self.info))
-        self.setLayout(column(split(Qt.Horizontal, panel("Task selection", controls),
-                                    panel("Execution", status), sizes=[320, 620])))
+        self.run = action("Start task", self.start, "primary")
+        self.cancel = action("Cancel task", backend.cancel_task, "stop")
+        selection = wrap(column(label("Behavior tree", "caption"), self.selector,
+                                row(self.run, self.cancel, None), None))
+        self.setLayout(column(split(Qt.Horizontal, panel("Task selection", selection),
+                                    panel("Execution", wrap(column(self.info, None))), sizes=[320, 620])))
         self.selector.currentIndexChanged.connect(self.refresh)
-        self.speed.valueChanged.connect(self.refresh)
         backend.changed.connect(self.refresh)
         self.refresh()
 
-    def selected(self):
-        selected_id = self.selector.currentData()
-        return next((task for task in self.catalog if task.id == selected_id), None)
-
-    def start(self, waypoint):
-        task = self.selected()
-        if task is None or waypoint is None:
+    def start(self):
+        task_id = self.selector.currentData()
+        if task_id is None or not self.backend.task_ready():
             return
-        destination = task.steps[waypoint - 1] if waypoint else task.title
-        if QMessageBox.question(
-            self, "Confirm PULSA 7 motion",
-            f"Run {destination}? Confirm the selected route from the current arm position is clear "
-            "and site personnel have authorized this motion.",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        ) == QMessageBox.Yes:
-            self.backend.start_waypoints(task.id, self.speed.value(), waypoint)
+        if QMessageBox.question(self, "Confirm task start", f"Start {task_id}? Confirm the workcell is ready.",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.backend.start_task(task_id)
 
     def refresh(self):
-        catalog = self.backend.waypoint_catalog()
+        b = self.backend
+        catalog = b.task_catalog()
         if catalog != self.catalog:
             previous = self.selector.currentData()
             self.catalog = catalog
             self.selector.blockSignals(True)
             self.selector.clear()
-            for task in catalog:
-                self.selector.addItem(task.title, task.id)
+            for task_id in catalog:
+                self.selector.addItem(task_id, task_id)
             index = self.selector.findData(previous)
             if index >= 0:
                 self.selector.setCurrentIndex(index)
             self.selector.blockSignals(False)
-        task = self.selected()
-        if task != self.details_task:
-            self.details_task = task
-            self.target.clear()
-            if task:
-                for index, name in enumerate(task.steps, 1):
-                    self.target.addItem(name, index)
-            self.description.setText(task.description if task else "Waiting for the task catalog")
-        busy = self.backend.waypoint_busy()
-        self.selector.setEnabled(not busy)
-        self.speed.setEnabled(not busy)
-        self.target.setEnabled(not busy)
-        ready = task is not None and self.backend.waypoint_ready()
-        self.run.setEnabled(ready)
-        self.step.setEnabled(ready)
-        self.cancel.setEnabled(self.backend.controls and busy)
-        multiplier = self.speed.value()
-        running_here = task is not None and task.id == self.backend.waypoint_task_id and busy
-        active_step = self.backend.waypoint_step if running_here else 0
-        key = (task, multiplier, active_step)
-        if key != self.display_key:
-            self.display_key = key
-            rows = [
-                (name, f"{base}%", f"{max(1, (base * multiplier + 50) // 100)}%",
-                 "Current" if index == active_step else "")
-                for index, (name, base) in enumerate(zip(task.steps, task.base_speeds), 1)
-            ] if task else []
-            fill_table(self.preview, rows)
-        detail = self.backend.waypoint_message if busy or self.backend.waypoint_task_id else ""
-        if ready and not detail:
-            detail = "Ready"
-        elif not busy and not ready and task:
-            detail += "\nSelect PULSA 7, confirm idle feedback and turn off Manual control."
-        self.info.setText(detail.strip())
+        busy = b.task_busy()
+        self.selector.setEnabled(bool(catalog) and not busy)
+        self.run.setEnabled(self.selector.currentData() is not None and b.task_ready())
+        self.cancel.setEnabled(b.controls and b.task_available() and busy)
+        if not b.task_available():
+            detail = "Task server unavailable"
+        elif not catalog:
+            detail = "No tasks registered"
+        elif not b.controls:
+            detail = "Task execution requires a control session"
+        elif busy:
+            detail = b.task_message if b.task_active else "A task is running"
+        else:
+            detail = b.task_message or ("Ready" if b.task_ready() else "Waiting for the task server to become idle")
+        self.info.setText(detail)
 
 
 class Tasks(Page):
     def __init__(self, backend):
-        super().__init__(backend, "Tasks", "Dynamic insertion workflow")
-        self.waypoints = WaypointPanel(backend) if getattr(backend, "managed", False) and hasattr(backend, "waypoint_ready") else None
-        if self.waypoints is not None:
-            self.put(self.waypoints)
+        super().__init__(backend, "Tasks", "Workcell task execution")
+        self.task_panel = TaskPanel(backend) if getattr(backend, "managed", False) else None
+        if self.task_panel is not None:
+            self.put(self.task_panel)
             return
         self.workflow = Workflow(backend)
-        self.mode = label(backend.mode, "chip")
         self.status = label("Pending", "metric")
         self.run = action("Start / resume", lambda: backend.start() if backend.interactive else None, "primary")
         self.pause = action("Pause", lambda: backend.pause() if backend.interactive else None)
         self.stop = action("Software stop", lambda: backend.stop() if backend.interactive else None, "stop")
         self.metrics = table(("Metric", "Value"))
-        self.put(split(Qt.Horizontal, panel("Dynamic insertion", self.workflow, self.mode),
+        self.put(split(Qt.Horizontal, panel("Dynamic insertion", self.workflow),
                        panel("Cycle control", wrap(column(self.status, row(self.run, self.pause), self.stop, self.metrics))),
                        sizes=[650, 400]))
         backend.changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self):
+        if self.task_panel is not None:
+            self.task_panel.refresh()
+            return
         b = self.backend
-        self.mode.setText(b.mode)
         self.status.setText(b.state)
         self.run.setEnabled(b.interactive and b.owner in ("Free", "Task") and b.state in ("Ready", "Paused"))
         self.pause.setEnabled(b.interactive and b.state == "Running")
@@ -952,6 +925,7 @@ class Diagnostics(Page):
             self.target, row(self.trigger_fault, self.trigger_offline, self.trigger_stale, self.restore), self.conflict)))
         health = split(Qt.Horizontal, panel("Device health", self.devices), panel("Backend telemetry", self.metrics),
                        scenarios, sizes=[360, 310, 380])
+        scenarios.setVisible(backend.interactive)
         self.events = Events(backend)
         self.put(split(Qt.Vertical, health, panel("Events", self.events), sizes=[285, 340]))
         backend.changed.connect(self.refresh)
@@ -982,7 +956,7 @@ class Diagnostics(Page):
         age = b.age()
         faults = sum(status in ("Offline", "Fault", "Stale") for status in b.health.values())
         fill_table(self.metrics, [
-            ("Mode", b.mode), ("Local receipt age", f"{age*1000:.0f} ms" if age is not None else "N/A"),
+            ("State", b.state), ("Local receipt age", f"{age*1000:.0f} ms" if age is not None else "N/A"),
             ("Active device issues", faults), ("Control loop", "N/A"), ("Network latency", "N/A"),
         ])
         for button in (self.trigger_fault, self.trigger_offline, self.trigger_stale, self.restore):
@@ -1003,7 +977,7 @@ class Settings(Page):
         self.save = action("Export current YAML", self.save_profile)
         if self.managed:
             self.save.hide()
-            self.machine_path = QLineEdit(str(Path.home() / ".ros/plugconfig/anyplug.machine.yaml"))
+            self.machine_path = QLineEdit(default_machine_yaml())
             self.machine_path.setPlaceholderText("Path to machine YAML")
             self.machine_path.returnPressed.connect(self.open_profile)
             self.browse = action("Browse…", self.browse_machine_file)
@@ -1013,12 +987,18 @@ class Settings(Page):
         self.selection = QComboBox()
         self.apply_ = action("Apply Mock profile", self.apply_profile, "primary")
         if self.managed:
+            self.workcell.hide()
             path_row = row(self.machine_path, self.browse, self.open)
             path_row.setStretch(0, 1)
-            profile_controls = column(self.workcell, path_row, self.manager_notice, self.import_notice)
-        else:
+            profile_controls = column(path_row, self.manager_notice, self.import_notice)
+            top = panel("Machine configuration", wrap(profile_controls))
+        elif backend.interactive:
             profile_controls = column(self.workcell, row(self.selection, self.apply_, None, self.open, self.save))
-        top = panel("Workcell profile", wrap(profile_controls))
+            top = panel("Workcell profile", wrap(profile_controls))
+        else:
+            self.workcell.hide()
+            profile_controls = column()
+            top = panel("Workcell profile", wrap(profile_controls))
         self.map = table(("Role", "Parent frame", "Binding"))
         tabs = QTabWidget()
         tabs.addTab(self.devices, "Device bindings")
@@ -1055,14 +1035,13 @@ class Settings(Page):
         if self.managed:
             connected = b.manager_connected()
             self.open.setEnabled(connected and not b.manager_busy)
-            self.manager_notice.setText("Waiting for Device Manager status or service. Check the managed launcher and ROS domain."
+            self.manager_notice.setText("Waiting for Device Manager status or service. Check ./help/start.sh and the ROS domain."
                                         if not connected else "Device Manager connected · request in progress"
                                         if b.manager_busy else "Device Manager connected")
         self.save.setEnabled(b.interactive)
-        self.mode.setText(f"{b.mode}\n\n"
-                          + ("Synthetic fixtures run locally and expose no hardware transport." if b.interactive
-                             else "Driver lifecycle is handled by the background Device Manager." if self.managed
-                             else "ROS WorkcellStatus subscription. Device lifecycle and command services are unavailable."))
+        self.mode.setText("Synthetic fixtures run locally and expose no hardware transport." if b.interactive
+                          else "Driver lifecycle is handled by the background Device Manager." if self.managed
+                          else "ROS WorkcellStatus subscription. Device lifecycle and command services are unavailable.")
 
     def apply_profile(self):
         if self.backend.interactive and self.selection.currentText():

@@ -1,5 +1,7 @@
 # all-in-one 现场设备接入
 
+本页用于工程调试验证旧控制接口。现场日常操作使用 `./help/start.sh`，关闭窗口后用 `./help/start.sh ui-only` 重新打开界面。
+
 ## 环境
 
 在开启预览和 Control Center 的两个终端中，加载同一套 ROS 环境：
@@ -38,7 +40,7 @@ ros2 run anyplug_ui control_center --backend legacy
 ros2 run anyplug_ui control_center --backend legacy --enable-legacy-controls
 ```
 
-在顶栏确认 Manual control。它表示新版 UI 的手动模式；旧程序的直接控制链路没有接入统一的跨进程控制权仲裁。系统任务执行、控制柜状态、设备反馈时效和服务发现用于禁用不满足条件的命令。
+Robot 与 End Effector 页根据系统任务、控制柜状态、设备反馈时效和服务发现启用命令。跨旧进程的独占控制权按现场操作规程管理。
 
 - End effector 有 0–1000 原始单位的直线目标、−90° 到 270° 的旋转目标、轴反馈、预设、停止旋转、初始化和清报警。轴定位通过旧版 ToolDahunnCtrl 服务。停止旋转按已核对的 C++ 驱动协议发送独立停止命令，界面保留实际角度反馈。
 - Robot 读取关节位置／速度／力矩和 TCP 位置；通过旧版服务做模式切换、关节目标、TCP 位姿、基座／工具相对 MoveL、复位、清零 F/T 和软件停止。关节角与相对旋转用 rad，XYZ 用 m，位姿四元数按 XYZW。

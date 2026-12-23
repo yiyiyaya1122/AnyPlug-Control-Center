@@ -208,6 +208,90 @@ cameras:
     assert all(runtime.process is None for runtime in manager.runtimes.values())
 
 
+def test_machine_yaml_path_defaults_to_site_file(monkeypatch, tmp_path):
+    from anyplug_device_manager.machine_profile import SITE_MACHINE_YAML, machine_yaml_path
+
+    monkeypatch.delenv("ANYPLUG_MACHINE_YAML", raising=False)
+    assert machine_yaml_path() == SITE_MACHINE_YAML
+    override = tmp_path / "custom.yaml"
+    monkeypatch.setenv("ANYPLUG_MACHINE_YAML", str(override))
+    assert machine_yaml_path() == override
+    assert machine_yaml_path(str(tmp_path / "explicit.yaml")) == tmp_path / "explicit.yaml"
+
+
+def test_dobot_machine_yaml_maps_controller_address_and_type():
+    from anyplug_device_manager.machine_profile import parse_machine_profile
+    from anyplug_device_manager.registry import command
+
+    profiles, domain, skipped = parse_machine_profile("""
+dobot:
+  ip: 192.168.5.1
+  robot_type: cr5
+cameras:
+- camera_name: cam_0
+  serial_no: _218622277940
+""")
+    assert domain is None and skipped == []
+    assert set(profiles) == {"arm_main", "cam_0"}
+    assert profiles["arm_main"]["model"] == "dobot_pulsa7"
+    argv = command("arm_main", profiles["arm_main"])
+    assert argv[:4] == ("env", "IP_address=192.168.5.1", "DOBOT_TYPE=cr5", "ros2")
+    with pytest.raises(ValueError, match="either flexiv or dobot"):
+        parse_machine_profile("flexiv: {robot_sn: Rizon4-1}\ndobot: {ip: 192.168.5.1}\n")
+
+
+def test_hardware_only_machine_yaml_needs_no_runtime_fields():
+    from anyplug_device_manager.machine_profile import parse_machine_profile
+
+    profiles, domain, skipped = parse_machine_profile("""
+flexiv:
+  feedback_rate: 40.0
+  robot_sn: Rizon4-063799
+rgi_gripper:
+  port: /dev/serial/by-id/usb-tool
+cameras:
+- camera_name: cam_0
+  serial_no: _218622277940
+  enable_depth: 'false'
+  enable_color: 'true'
+""")
+    assert domain is None and skipped == []
+    assert set(profiles) == {"arm_main", "tool_main", "cam_0"}
+    assert profiles["cam_0"]["configuration"]["serial"] == "218622277940"
+    assert profiles["cam_0"]["configuration"]["depth"] is False
+
+
+def test_machine_yaml_replace_and_autostart_skips_external(system, tmp_path):
+    from anyplug_device_manager.machine_profile import load_machine_profile
+
+    source = tmp_path / "anyplug.machine.yaml"
+    source.write_text("""
+flexiv:
+  robot_sn: Rizon4-123
+rgi_gripper:
+  port: /dev/serial/by-id/usb-tool
+cameras:
+  - camera_name: cam_0
+    serial_no: _111
+  - camera_name: cam_2
+    serial_no: _222
+""")
+    manager, _ = system
+    manager.save("cam_6", "realsense_d405", {"serial": "333"})
+    profiles, _, _ = load_machine_profile(source)
+    manager.replace(profiles)
+    assert set(manager.profiles) == {"arm_main", "tool_main", "cam_0", "cam_2"}
+    assert "cam_6" not in manager.profiles
+    manager.monitor("cam_0", True, None)
+    results = {role: (accepted, message) for role, accepted, message in manager.autostart({"cam_0": True})}
+    assert results["cam_0"] == (True, "External driver left in place")
+    assert manager.runtimes["cam_0"].process is None
+    assert results["cam_2"][0] and manager.runtimes["cam_2"].process is not None
+    assert results["tool_main"][0] and manager.runtimes["tool_main"].process is not None
+    assert results["arm_main"][0] and manager.runtimes["arm_main"].process is not None
+    assert not manager.runtimes["arm_main"].active["configuration"]["auto_enable"]
+
+
 def test_machine_import_rejects_an_invalid_entry_before_saving(system):
     from anyplug_device_manager.machine_profile import parse_machine_profile
 

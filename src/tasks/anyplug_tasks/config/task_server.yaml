@@ -1,0 +1,10 @@
+task_server:
+  ros__parameters:
+    action_name: task_action_server
+    default_tree: Main
+    task_ids: [Main]
+    tick_frequency: 30.0
+    plugins:
+      - anyplug_tasks/bt_plugins
+    behavior_trees:
+      - anyplug_tasks/behavior_trees

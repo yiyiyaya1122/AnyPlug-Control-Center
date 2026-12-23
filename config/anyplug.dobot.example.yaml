@@ -1,0 +1,20 @@
+# Template for a DOBOT PULSA 7 station. Copy to the site file on each industrial PC:
+#   mkdir -p ~/.ros/plugconfig
+#   cp config/anyplug.dobot.example.yaml ~/.ros/plugconfig/anyplug.machine.yaml
+# Then edit the controller IP, gripper port and camera serial for that machine.
+# The site file is outside this repository and is not tracked by git.
+
+dobot:
+  ip: 192.168.5.1
+  robot_type: cr5
+  auto_enable: true
+
+rgi_gripper:
+  port: /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG02Q5NT-if00-port0
+
+cameras:
+- camera_name: cam_0
+  serial_no: _218622277940
+  enable_depth: 'false'
+  enable_color: 'true'
+  enable: 'true'

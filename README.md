@@ -40,4 +40,6 @@ ros2 launch anyplug_bringup workcell.launch.py \
 
 ## Control Center
 
-新版 Qt 工位操作台位于 `src/anyplug_ui`。默认运行本地 Mock；用 `--backend ros` 订阅现有工位状态。运行说明、测试命令及页面截图见 [Control Center 文档](docs/ui/README.md)。
+Qt 工位操作台位于 `src/anyplug_ui`。现场用 `./help/start.sh` 启动真机工位和设备管理器。关闭窗口后，用 `./help/start.sh ui-only` 重新打开界面。运行与测试说明见 [Control Center 文档](docs/ui/README.md)。
+
+任务相关 ROS 包集中在 `src/tasks/`。`anyplug_tasks` 提供任务服务和行为树，`behaviortree_cpp` 提供行为树执行库。

@@ -24,7 +24,7 @@ def model_catalog(snapshot):
     notice = ""
     if "dobot_pulsa7" in MODELS and "dobot_pulsa7" not in published:
         notice = ("Device Manager is still running the previous build. "
-                  "Quit the whole managed launcher and start it again before saving PULSA 7.")
+                  "Quit Control Center and start it again before saving PULSA 7.")
     return MODELS, notice
 
 

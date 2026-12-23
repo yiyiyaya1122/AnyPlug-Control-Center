@@ -72,11 +72,11 @@ def test_mock_two_axes_and_legacy_command_gating():
     timestamp = monotonic()
     readbacks = {"cabinet": (timestamp, (False, True)), "joint": (timestamp, ((0,)*7, (), ())),
                  "tool": (timestamp, (300, 90, True, 0))}
-    assert allowed("joint", True, True, "idle", readbacks)
-    assert not allowed("joint", True, True, "busy", readbacks)
-    assert not allowed("joint", False, True, "idle", readbacks)
+    assert allowed("joint", True, "idle", readbacks)
+    assert not allowed("joint", True, "busy", readbacks)
+    assert not allowed("joint", False, "idle", readbacks)
     readbacks["cabinet"] = (timestamp, (True, True))
-    assert not allowed("rgi", True, True, "idle", readbacks)
+    assert not allowed("rgi", True, "idle", readbacks)
 
 
 def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch):
@@ -152,8 +152,6 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         assert arm_state.native_mode == "free_drive"
         assert arm_state.status == "enabled"
         assert arm_state.wrench == wrench
-        assert not backend.execute("joint", "0,0,0,0,0,0,0")
-        backend.arm_manual(True)
         wait(lambda: backend.ready("joint") and backend.ready("rgi"))
         assert backend.execute("joint", "0,0,0,0,0,0,0")
         wait(lambda: bool(params[joint_service]) and not backend.pending)
@@ -241,8 +239,6 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
 
     try:
         wait(lambda: backend.pulsa_mode() == 9 and "pulsa_clear" in backend.endpoints)
-        assert not backend.ready("pulsa_clear")
-        backend.arm_manual(True)
         wait(lambda: backend.ready("pulsa_clear"))
         assert not backend.ready("pulsa_enable")
         assert backend.execute("pulsa_clear")
@@ -477,7 +473,7 @@ def test_offline_stop_requires_confirmation_but_configuration_stays_available(mo
 def test_controller_status_explains_estop_and_disabled_state():
     backend = SimpleNamespace(
         readbacks={"cabinet": (monotonic(), (True, False))},
-        controls=True, manual=True, task_status="idle", endpoints={"pose"},
+        controls=True, task_status="idle", endpoints={"pose"}, site_profiles={},
     )
     assert "E-stop active" in LegacyBackend.arm_control_reason(backend)
     backend.readbacks["cabinet"] = (monotonic(), (False, False))
@@ -486,3 +482,101 @@ def test_controller_status_explains_estop_and_disabled_state():
     backend.readbacks = {}
     backend.endpoints = set()
     assert "Pulsa7" in LegacyBackend.arm_control_reason(backend)
+
+
+def test_managed_toolbar_has_one_robot_action(monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QCheckBox, QFrame, QPushButton, QToolButton
+    from anyplug_ui.app import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    backend = LegacyBackend(controls=True, managed=True)
+    window = MainWindow(backend, tmp_path)
+    try:
+        bar = window.findChild(QFrame, "top")
+        assert [button.text() for button in bar.findChildren(QPushButton)] == ["Stop robot"]
+        assert not bar.findChildren(QToolButton)
+        assert not bar.findChildren(QCheckBox)
+        assert not hasattr(window, "mode_chip")
+        assert "MANAGED" not in window.foot.text()
+        assert "MANAGED" not in window.state_chip.text()
+        assert window.profile_box.isHidden()
+        assert window.workcell_label.isHidden()
+        assert window.pages["Settings"].workcell.isHidden()
+        assert not window.stop.isEnabled()
+        backend.endpoints.add("stop")
+        backend.task_status = "busy"
+        window.refresh()
+        assert window.stop.isEnabled()
+        window.stop.click()
+        assert backend.stop_requested.is_set()
+        window.navigate("Tasks")
+        for name, button in (("Conveyor", "run"), ("Diagnostics", "trigger_fault")):
+            page = window.pages[name]
+            assert not getattr(page, button).isVisibleTo(page)
+        window.navigate("Robot")
+        assert backend.control_role == "arm_main"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_managed_control_services_are_prepared_once_for_the_selected_device(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    backend = LegacyBackend(controls=True, managed=True)
+    calls = []
+    monkeypatch.setattr(backend, "request_manager", lambda role, operation: calls.append((role, operation)) or True)
+    try:
+        backend.manager_time = monotonic()
+        backend.manager_snapshot = {"devices": [
+            {"id": "arm_main", "state": "Ready", "active": {"model": "dobot_pulsa7"}},
+            {"id": "tool_main", "state": "Ready"},
+        ]}
+        backend.task_status = "idle"
+        backend.set_control_page("Robot")
+        backend.prepare_control_services()
+        assert not calls
+        backend.set_control_page("End effector")
+        backend.task_status = "busy"
+        backend.prepare_control_services()
+        assert not calls
+        backend.task_status = "idle"
+        backend.prepare_control_services()
+        backend.prepare_control_services()
+        assert calls == [("tool_main", "control")]
+    finally:
+        backend.close()
+        app.processEvents()
+
+
+def test_tasks_page_uses_catalog_and_unified_action_backend(monkeypatch, tmp_path):
+    from PyQt5.QtWidgets import QMessageBox
+    from anyplug_ui.app import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    backend = LegacyBackend(controls=True, managed=True)
+    window = MainWindow(backend, tmp_path)
+    try:
+        window.navigate("Tasks")
+        panel = window.pages["Tasks"].task_panel
+        assert not panel.run.isEnabled()
+        backend.task_status = "idle"
+        backend.incoming["task_available"] = (monotonic(), True)
+        backend.incoming["task_catalog"] = (monotonic(), ("CheckCamera", "InspectWorkcell"))
+        backend.changed.emit()
+        assert panel.selector.count() == 2
+        panel.selector.setCurrentIndex(1)
+        assert panel.run.isEnabled()
+        assert not backend.start_task("UnlistedTask")
+        panel.run.click()
+        assert list(backend.task_request) == ["InspectWorkcell"]
+        assert not backend.start_task("CheckCamera")
+        assert not panel.run.isEnabled()
+        panel.cancel.click()
+        assert backend.task_cancel.is_set()
+    finally:
+        window.close()
+        app.processEvents()

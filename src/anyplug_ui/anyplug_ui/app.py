@@ -5,13 +5,13 @@ import signal
 import sys
 from time import strftime
 
-from PyQt5.QtCore import QEvent, QSize, Qt, QTimer
+from PyQt5.QtCore import QEvent, QSize, QTimer
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QMainWindow, QMessageBox, QPushButton, QStackedWidget,
+    QApplication, QButtonGroup, QComboBox, QFrame, QMainWindow, QPushButton, QStackedWidget,
     QToolButton, QWidget,
 )
 
-from .backend import MockBackend, RosBackend
+from .backend import RosBackend
 from .pages import Calibration, Cameras, Conveyor, Diagnostics, Force, Overview, Robot, Settings, Tasks, Tool
 from .theme import QSS, icon
 from .widgets import column, label, row, set_chip, status_tone
@@ -19,8 +19,6 @@ from .widgets import column, label, row, set_chip, status_tone
 VERSION = "0.1.0"
 PAGES = ("Overview", "Robot", "End effector", "Cameras", "Force / Torque", "Conveyor",
          "Tasks", "Calibration", "Diagnostics", "Settings")
-SHOTS = ("01_overview", "02_robot", "03_end_effector", "04_cameras", "05_force_torque", "06_conveyor",
-         "07_tasks", "08_calibration", "09_diagnostics", "10_settings")
 
 
 class MainWindow(QMainWindow):
@@ -72,36 +70,23 @@ class MainWindow(QMainWindow):
         title = label("AnyPlug", "brand")
         suffix = label("CONTROL CENTER", "caption")
         branding = row(brand, column(title, suffix, spacing=0), spacing=7)
+        self.workcell_label = label("Workcell", "caption")
         self.profile_box = QComboBox()
         self.profile_box.setMinimumWidth(146)
         self.profile_box.setMaximumWidth(195)
         self.profile_box.currentTextChanged.connect(self.switch_profile)
-        self.mode_chip = label("", "chip")
+        show_profile = self.backend.interactive
+        self.workcell_label.setVisible(show_profile)
+        self.profile_box.setVisible(show_profile)
         self.state_chip = label("", "chip")
-        self.control_owner = label("", "muted")
-        self.control_owner.setMinimumWidth(76)
-        self.start = QPushButton("Start", objectName="primary")
-        self.start.setIcon(icon("play", "#b6f6ff"))
-        self.pause = QPushButton("Pause")
-        self.pause.setIcon(icon("pause"))
-        self.stop = QPushButton("Software stop", objectName="stop")
+        self.stop = QPushButton("Stop robot", objectName="stop")
         self.stop.setIcon(icon("stop", "#ffe4e5"))
-        self.stop.setToolTip("Send a software stop to the selected backend")
-        self.manual = QCheckBox("Manual control")
-        self.manual.setVisible(getattr(self.backend, "controls", False))
         if getattr(self.backend, "legacy", False):
-            self.manual.toggled.connect(self.toggle_manual)
             self.stop.clicked.connect(lambda: self.backend.execute("stop"))
-        if self.backend.interactive:
-            self.start.clicked.connect(self.backend.start)
-            self.pause.clicked.connect(self.backend.pause)
+        elif self.backend.interactive:
             self.stop.clicked.connect(self.backend.stop)
-        alarms = QToolButton()
-        alarms.setIcon(icon("Diagnostics"))
-        alarms.setToolTip("Open diagnostics and alarms")
-        alarms.clicked.connect(lambda: self.navigate("Diagnostics"))
-        layout = row(branding, label("Workcell", "caption"), self.profile_box, self.mode_chip, self.state_chip,
-                     self.control_owner, None, self.manual, alarms, self.start, self.pause, self.stop)
+        layout = row(branding, self.workcell_label, self.profile_box, self.state_chip,
+                     None, self.stop)
         layout.setContentsMargins(15, 5, 12, 6)
         bar.setLayout(layout)
         return bar
@@ -167,7 +152,9 @@ class MainWindow(QMainWindow):
             if index >= 0:
                 page.selector.setCurrentIndex(index)
         page.refresh()
-        if name == "Tasks":
+        if getattr(self.backend, "legacy", False):
+            self.backend.set_control_page(name)
+        if name == "Tasks" and hasattr(page, "workflow"):
             page.workflow.refresh()
 
     def update_profiles(self):
@@ -178,45 +165,23 @@ class MainWindow(QMainWindow):
         self.profile_box.setCurrentText(b.profile.id)
         self.profile_box.blockSignals(False)
 
-    def toggle_manual(self, enabled):
-        if enabled and QMessageBox.question(
-                self, "Enable legacy control",
-                "Confirm on-site authorization and end control in the old UI and automatic task runner.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            enabled = False
-        if enabled and getattr(self.backend, "managed", False):
-            self.backend.request_manager("", "control")
-        self.backend.arm_manual(enabled)
-        self.refresh()
-
     def switch_profile(self, name):
         if name and self.backend.interactive and not self.backend.apply(name):
             self.update_profiles()
 
     def refresh(self):
         b = self.backend
-        set_chip(self.mode_chip, b.mode, "cyan")
         set_chip(self.state_chip, b.state, status_tone(b.state))
-        self.control_owner.setText(f"Owner: {b.owner}")
         self.profile_box.setEnabled(b.interactive and b.state not in ("Running", "Paused") and b.owner == "Free")
-        self.start.setEnabled(b.interactive and b.state in ("Ready", "Paused") and b.owner in ("Free", "Task"))
-        self.pause.setEnabled(b.interactive and b.state == "Running")
         legacy = getattr(b, "legacy", False)
         self.stop.setEnabled(b.interactive or (legacy and b.ready("stop")))
-        self.stop.setToolTip("Send Mock software stop" if b.interactive else
-                             "Request legacy robot stop" if legacy else "No stop endpoint in read-only mode")
-        if legacy:
-            self.manual.setEnabled(b.controls and b.task_status == "idle"
-                                   and not getattr(b, "waypoint_busy", lambda: False)())
-            self.manual.blockSignals(True)
-            self.manual.setChecked(b.manual)
-            self.manual.blockSignals(False)
+        self.stop.setToolTip("Request a robot stop" if self.stop.isEnabled() else "Robot stop service unavailable")
         issues = (sum(d["state"] in ("Fault", "Failed") for d in b.manager_snapshot.get("devices", []))
                   if getattr(b, "managed", False)
                   else sum(v in ("Fault", "Offline", "Stale") for v in b.health.values()))
         age = b.age()
         age_text = f"{age*1000:.0f} ms" if age is not None else "N/A"
-        self.foot.setText(f"{b.mode}    /    Receipt age: {age_text}    /    Control loop: N/A    /    Device issues: {issues}    /    Hardware E-stop: N/A")
+        self.foot.setText(f"Receipt age: {age_text}    /    Control loop: N/A    /    Device issues: {issues}    /    Hardware E-stop: N/A")
         self.time.setText(strftime("%H:%M:%S"))
 
     def showEvent(self, event):
@@ -250,13 +215,11 @@ def models_path(argument):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="AnyPlug Control Center")
-    parser.add_argument("--backend", choices=("mock", "ros", "legacy", "managed"), default="mock")
-    parser.add_argument("--profile", default="mock_flexiv", help="Built-in fixture ID or Mock YAML path")
+    parser.add_argument("--backend", choices=("ros", "legacy", "managed"), default="managed")
     parser.add_argument("--topic", default="/workcell_status/status")
     parser.add_argument("--enable-legacy-controls", action="store_true",
-                        help="Expose explicit manual legacy control after on-site authorization")
+                        help="Enable robot and tool commands for this session")
     parser.add_argument("--models")
-    parser.add_argument("--screenshots", type=Path, help="Capture actual Mock UI pages to this directory")
     parser.add_argument("--size", default="1540x920", help="Window size WIDTHxHEIGHT")
     if argv is None:
         argv = sys.argv[1:]
@@ -267,8 +230,6 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.enable_legacy_controls and args.backend not in ("legacy", "managed"):
         parser.error("--enable-legacy-controls requires --backend legacy or managed")
-    if args.screenshots and args.backend != "mock":
-        parser.error("--screenshots requires the Mock backend")
     try:
         width, height = (int(value) for value in args.size.lower().split("x"))
     except ValueError:
@@ -278,17 +239,7 @@ def main(argv=None):
     app.setStyle("Fusion")
     app.setApplicationName("AnyPlug Control Center")
     app.setStyleSheet(QSS)
-    if args.backend == "mock":
-        backend = MockBackend()
-        if args.profile in backend.profiles:
-            if args.profile != backend.profile.id:
-                backend.apply(args.profile)
-        else:
-            try:
-                backend.import_profile(args.profile)
-            except (OSError, ValueError) as error:
-                parser.error(str(error))
-    elif args.backend in ("legacy", "managed"):
+    if args.backend in ("legacy", "managed"):
         from .legacy import LegacyBackend
         backend = LegacyBackend(args.enable_legacy_controls, managed=args.backend == "managed")
     else:
@@ -301,43 +252,7 @@ def main(argv=None):
         window.close()
     signal.signal(signal.SIGINT, quit_app)
     signal.signal(signal.SIGTERM, quit_app)
-    failures = []
-    if args.screenshots:
-        args.screenshots.mkdir(parents=True, exist_ok=True)
-        for _ in range(90):
-            backend.tick(dt=.08)
-        backend.start()
-        for _ in range(54):
-            backend.tick(dt=.08)
-        def capture(index=0):
-            if index == len(PAGES):
-                window.close()
-                return
-            if index == 1:
-                backend.stop()
-            elif index == 5:
-                backend.command_line(True, .25)
-            elif index == 6:
-                backend.start()
-                backend.tick(dt=4.8)
-            elif index == 7:
-                backend.stop()
-                window.pages["Calibration"].capture()
-                window.pages["Calibration"].capture()
-            window.navigate(PAGES[index])
-            QApplication.processEvents()
-            if index == 0 and window.pages["Overview"].scene.pending is not None:
-                QTimer.singleShot(130, lambda: capture(0))
-                return
-            path = args.screenshots / f"{SHOTS[index]}.png"
-            if not window.grab().save(str(path)):
-                failures.append(str(path))
-            QTimer.singleShot(130, lambda: capture(index+1))
-        QTimer.singleShot(170, capture)
-    code = app.exec_()
-    for path in failures:
-        print(f"Screenshot failed: {path}", file=sys.stderr)
-    return 1 if failures else code
+    return app.exec_()
 
 
 if __name__ == "__main__":
