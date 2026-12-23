@@ -211,8 +211,11 @@ class ManagerNode(Node):
             self.autostart_at = None
             self.inspect_graph()
             for role, accepted, message in self.supervisor.autostart(self.external):
-                log = self.get_logger().info if accepted else self.get_logger().error
-                log(f"Autostart {role}: {message}")
+                text = f"Autostart {role}: {message}"
+                if accepted:
+                    self.get_logger().info(text)
+                else:
+                    self.get_logger().error(text)
         for role in self.supervisor.runtimes:
             self.supervisor.monitor(role, self.external.get(role, False), self.feedback.get(role))
         if self.control_worker.process and self.control_worker.process.poll() is not None:

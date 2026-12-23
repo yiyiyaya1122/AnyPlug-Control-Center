@@ -63,12 +63,31 @@ class TmuxRunner:
             self._checked_at = now
         return self._panes
 
+    def find_role_pane(self, role):
+        live = dead = None
+        result = self.tmux("list-panes", "-s", "-t", self.session, "-F",
+                           "#{window_name} #{pane_id} #{pane_dead} #{pane_pid}", check=False)
+        for line in result.stdout.splitlines():
+            name, pane, is_dead, pid = line.split()
+            if name != role:
+                continue
+            if is_dead != "1":
+                return pane, False, int(pid)
+            dead = pane
+        return dead, True, 0
+
     def __call__(self, role, argv, logfile):
         pane = self.windows.get(role)
-        new_window = pane not in self.panes()
-        if new_window:
-            pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{self.session}:",
-                             "-n", role, "sleep", "infinity").stdout.strip()
+        created = False
+        if pane not in self.panes():
+            pane, dead, pid = self.find_role_pane(role)
+            if pane and not dead:
+                self.windows[role] = pane
+                return TmuxProcess(self, pane, pid)
+            if not pane:
+                pane = self.tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", f"{self.session}:",
+                                 "-n", role, "sleep", "infinity").stdout.strip()
+                created = True
         elif not self.panes()[pane][1]:
             raise OSError(f"Driver window for {role} is still running")
 
@@ -77,12 +96,12 @@ class TmuxRunner:
             worker = ("bash", "-c", 'source "$1" || exit; shift; exec "$@"', "anyplug",
                       self.environment_script, *worker)
         try:
-            if new_window:
+            if created:
                 self.tmux("set-option", "-w", "-t", pane, "remain-on-exit", "on")
-            respawn_args = ("-k",) if new_window else ()
+            respawn_args = ("-k",) if created else ()
             self.tmux("respawn-pane", *respawn_args, "-t", pane, *worker)
         except OSError:
-            if new_window:
+            if created:
                 self.tmux("kill-pane", "-t", pane, check=False)
             raise
         self._checked_at = float("-inf")

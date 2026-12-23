@@ -103,7 +103,7 @@ open_ui() {
         fi
         pane="$(tmux new-window -d -P -F '#{pane_id}' -t "$target:" -n control_center sleep infinity)"
     fi
-    initialize_pane "$pane" --stop-on-success "${ui[@]}" "$@"
+    initialize_pane "$pane" "${ui[@]}" "$@"
 }
 
 load_session_environment() {

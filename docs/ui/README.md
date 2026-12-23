@@ -26,7 +26,7 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q src/anyplug_ui/test
 
 ## 真机手眼标定
 
-先用 `./help/start.sh` 启动工位。若窗口已关闭，再用 `./help/start.sh ui-only` 打开界面。单独构建标定界面无需 `anyplug_tasks` 的 BehaviorTree.CPP 依赖。
+先用 `./help/start.sh` 启动工位。Control Center 退出后会自动重启。若该 tmux 窗口已被结束，再用 `./help/start.sh ui-only` 打开界面。单独构建标定界面无需 `anyplug_tasks` 的 BehaviorTree.CPP 依赖。
 
 在 Control Center 打开 **Calibration**，从 **Arm** 选择 **DOBOT PULSA 7**、**Flexiv Rizon 4** 或 **Active workcell arm**。PULSA 7 的 `GetPose` 消息类型由 `install/dobot/local_setup.bash` 提供。
 

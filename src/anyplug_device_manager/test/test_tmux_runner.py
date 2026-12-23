@@ -74,6 +74,18 @@ def test_tmux_preserves_an_immediate_driver_failure(runner, tmp_path):
     wait_for(lambda: process.poll() is not None)
 
 
+def test_tmux_reuses_an_existing_role_window_after_manager_restart(runner, tmp_path):
+    log = tmp_path / "reuse.log"
+    first = runner("cam_0", (sys.executable, "-u", "-c", "import time; print('ready', flush=True); time.sleep(60)"), log)
+    wait_for(lambda: log.is_file() and "ready" in log.read_text())
+    restarted = TmuxRunner("anyplug_test")
+    second = restarted("cam_0", (sys.executable, "-u", "-c", "import time; print('again', flush=True); time.sleep(60)"), log)
+    assert second.pane == first.pane
+    assert second.pid == first.pid
+    windows = runner.tmux("list-windows", "-t", runner.session, "-F", "#{window_name}").stdout.split()
+    assert windows.count("cam_0") == 1
+
+
 def test_tmux_ctrl_c_and_ctrl_backslash_restart_the_driver(runner, tmp_path):
     log = tmp_path / "restart.log"
     process = runner("cam_0", (sys.executable, "-u", "-c",

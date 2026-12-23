@@ -40,6 +40,6 @@ ros2 launch anyplug_bringup workcell.launch.py \
 
 ## Control Center
 
-Qt 工位操作台位于 `src/anyplug_ui`。现场用 `./help/start.sh` 启动真机工位和设备管理器。关闭窗口后，用 `./help/start.sh ui-only` 重新打开界面。运行与测试说明见 [Control Center 文档](docs/ui/README.md)。
+Qt 工位操作台位于 `src/anyplug_ui`。现场用 `./help/start.sh` 启动真机工位和设备管理器。Control Center 退出后会自动重启。若该 tmux 窗口已被结束，用 `./help/start.sh ui-only` 重新打开界面。运行与测试说明见 [Control Center 文档](docs/ui/README.md)。
 
 任务相关 ROS 包集中在 `src/tasks/`。`anyplug_tasks` 提供任务服务和行为树，`behaviortree_cpp` 提供行为树执行库。

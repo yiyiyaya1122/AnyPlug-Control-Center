@@ -10,7 +10,7 @@
 ./help/start.sh stop
 ```
 
-启动脚本创建一个后台 tmux session，默认名为 `anyplug_control`，等待 Device Manager 就绪后启动 UI。Device Manager 按工位 YAML 自动启动启用的硬件，每个角色在同一 session 中拥有一个驱动窗口。驱动、Device Manager 和任务服务退出后会自动重启，最多 300 次，间隔 1 秒。需要重启某个窗口时，附着到 session 后对该窗口按 `Ctrl-C` 或 `Ctrl-\`。需要关闭某个驱动时，结束对应的 tmux 窗口。界面里的 Stop driver 和 `./help/start.sh stop` 会停止进程，不会再拉起。`Ctrl-b d` 脱离 session 后程序继续运行。关闭 UI 后窗口保持关闭，可用 `./help/start.sh ui-only` 在该 session 中重新打开界面。
+启动脚本创建一个后台 tmux session，默认名为 `anyplug_control`，等待 Device Manager 就绪后启动 UI。Device Manager 按工位 YAML 自动启动启用的硬件，每个角色在同一 session 中拥有一个驱动窗口。驱动、Device Manager 和任务服务退出后会自动重启，最多 300 次，间隔 1 秒。需要重启某个窗口时，附着到 session 后对该窗口按 `Ctrl-C` 或 `Ctrl-\`。需要关闭某个驱动时，结束对应的 tmux 窗口。界面里的 Stop driver 和 `./help/start.sh stop` 会停止进程，不会再拉起。`Ctrl-b d` 脱离 session 后程序继续运行。关闭 UI 或在该窗口按 `Ctrl-C` 后，Control Center 也会自动重启。若窗口已被结束，可用 `./help/start.sh ui-only` 重新打开界面。
 
 工位 YAML 默认读取本机固定路径 `~/.ros/plugconfig/anyplug.machine.yaml`。该文件放在仓库外，不进入 git。可用 `machine_yaml:=/path/to/machine.yaml` 或 `ANYPLUG_MACHINE_YAML` 指定其他文件。模板见 `config/anyplug.flexiv.example.yaml` 和 `config/anyplug.dobot.example.yaml`。使用 `auto_start:=false` 只加载配置，随后可在 UI 中逐个启动设备。使用旧驱动时，可以设置 `ANYPLUG_LEGACY_SETUP` 和 `ANYPLUG_DDS_ENV`。如果定义了 `ROS_DOMAIN_ID`，它优先于工位 YAML。脚本将同一套 ROS 环境传给各后台窗口。
 

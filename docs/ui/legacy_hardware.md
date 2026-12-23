@@ -1,6 +1,6 @@
 # all-in-one 现场设备接入
 
-本页用于工程调试验证旧控制接口。现场日常操作使用 `./help/start.sh`，关闭窗口后用 `./help/start.sh ui-only` 重新打开界面。
+本页用于工程调试验证旧控制接口。现场日常操作使用 `./help/start.sh`。Control Center 退出后会自动重启；若该 tmux 窗口已被结束，用 `./help/start.sh ui-only` 重新打开界面。
 
 ## 环境
 
