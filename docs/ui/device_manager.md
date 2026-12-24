@@ -21,7 +21,7 @@
 1. 在 Robot、End effector 或 Cameras 中选择设备角色。
 2. 点击 Configure，选择型号并保存序列号或串口等参数。首版提供一个 Flexiv 工位角色、一个大寰 RGI 工位角色和五个相机角色。每个相机角色可以配置成 D405 或 Berxel 100E。
 3. 点击 Start driver。Starting 表示等待反馈，Ready 表示驱动已经提供有效反馈。相机页面可选 RGB 或 Depth，取决于驱动实际发布的话题。
-4. Stop driver 停止由本管理器启动的驱动。Restart 等待旧进程和发布者退出，并应用已保存的配置。保存当前运行设备的改动属于待生效配置。
+4. Stop driver 停止由本管理器启动的驱动。Pulsa7 在停止前会先下使能；Restart 只重启驱动，不改变使能状态。Restart 等待旧进程和发布者退出，并应用已保存的配置。保存当前运行设备的改动属于待生效配置。
 5. Failed 表示启动过程失败，Fault 表示运行中断或反馈过期。Driver log 查看最近输出。External 表示匹配的 ROS 话题已被外部程序发布，管理器跳过对该进程的启动、停止和重启。
 
 默认配置和会话日志保存在 `~/.config/anyplug-control/`。设备配置是本机文件，启动 UI 或管理器时只恢复配置；驱动需单独启动。不要同时用旧脚本和新管理器管理同一台设备。

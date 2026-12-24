@@ -5,13 +5,12 @@ import signal
 import sys
 from time import strftime
 
-from PyQt5.QtCore import QEvent, QSize, QTimer
+from PyQt5.QtCore import QSize, QTimer
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QFrame, QMainWindow, QPushButton, QStackedWidget,
+    QApplication, QButtonGroup, QFrame, QMainWindow, QPushButton, QStackedWidget,
     QToolButton, QWidget,
 )
 
-from .backend import RosBackend
 from .pages import Calibration, Cameras, Conveyor, Diagnostics, Force, Overview, Robot, Settings, Tasks, Tool
 from .theme import QSS, icon
 from .widgets import column, label, row, set_chip, status_tone
@@ -53,9 +52,7 @@ class MainWindow(QMainWindow):
         self.root = column(self.build_top(), self.body, self.build_footer(), spacing=0)
         self.root.setStretch(1, 1)
         frame.setLayout(self.root)
-        backend.inventory_changed.connect(self.update_profiles)
         backend.changed.connect(self.refresh)
-        self.update_profiles()
         self.navigate("Overview")
         self.refresh()
         self.clock = QTimer(self, interval=1000)
@@ -70,23 +67,12 @@ class MainWindow(QMainWindow):
         title = label("AnyPlug", "brand")
         suffix = label("CONTROL CENTER", "caption")
         branding = row(brand, column(title, suffix, spacing=0), spacing=7)
-        self.workcell_label = label("Workcell", "caption")
-        self.profile_box = QComboBox()
-        self.profile_box.setMinimumWidth(146)
-        self.profile_box.setMaximumWidth(195)
-        self.profile_box.currentTextChanged.connect(self.switch_profile)
-        show_profile = self.backend.interactive
-        self.workcell_label.setVisible(show_profile)
-        self.profile_box.setVisible(show_profile)
         self.state_chip = label("", "chip")
         self.stop = QPushButton("Stop robot", objectName="stop")
         self.stop.setIcon(icon("stop", "#ffe4e5"))
         if getattr(self.backend, "legacy", False):
             self.stop.clicked.connect(lambda: self.backend.execute("stop"))
-        elif self.backend.interactive:
-            self.stop.clicked.connect(self.backend.stop)
-        layout = row(branding, self.workcell_label, self.profile_box, self.state_chip,
-                     None, self.stop)
+        layout = row(branding, self.state_chip, None, self.stop)
         layout.setContentsMargins(15, 5, 12, 6)
         bar.setLayout(layout)
         return bar
@@ -140,8 +126,6 @@ class MainWindow(QMainWindow):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
     def navigate(self, name, role=None):
-        if self.backend.interactive:
-            self.backend.end_jog()
         page = self.pages[name]
         if getattr(self.backend, "legacy", False) and name not in ("Overview", "Cameras"):
             self.backend.camera(None, "RGB")
@@ -157,24 +141,11 @@ class MainWindow(QMainWindow):
         if name == "Tasks" and hasattr(page, "workflow"):
             page.workflow.refresh()
 
-    def update_profiles(self):
-        b = self.backend
-        self.profile_box.blockSignals(True)
-        self.profile_box.clear()
-        self.profile_box.addItems(list(b.profiles) if b.interactive else [b.profile.id])
-        self.profile_box.setCurrentText(b.profile.id)
-        self.profile_box.blockSignals(False)
-
-    def switch_profile(self, name):
-        if name and self.backend.interactive and not self.backend.apply(name):
-            self.update_profiles()
-
     def refresh(self):
         b = self.backend
         set_chip(self.state_chip, b.state, status_tone(b.state))
-        self.profile_box.setEnabled(b.interactive and b.state not in ("Running", "Paused") and b.owner == "Free")
         legacy = getattr(b, "legacy", False)
-        self.stop.setEnabled(b.interactive or (legacy and b.ready("stop")))
+        self.stop.setEnabled(legacy and b.ready("stop"))
         self.stop.setToolTip("Request a robot stop" if self.stop.isEnabled() else "Robot stop service unavailable")
         issues = (sum(d["state"] in ("Fault", "Failed") for d in b.manager_snapshot.get("devices", []))
                   if getattr(b, "managed", False)
@@ -188,18 +159,8 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         QTimer.singleShot(0, lambda: self.stack.currentWidget().refresh())
 
-    def changeEvent(self, event):
-        if (event.type() == QEvent.ActivationChange and not self.isActiveWindow()
-                and getattr(self, "backend", None) is not None and self.backend.interactive):
-            self.backend.end_jog()
-        super().changeEvent(event)
-
     def closeEvent(self, event):
-        if self.backend.interactive:
-            self.backend.end_jog()
-            self.backend.timer.stop()
-        else:
-            self.backend.close()
+        self.backend.close()
         super().closeEvent(event)
 
 
@@ -215,10 +176,6 @@ def models_path(argument):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="AnyPlug Control Center")
-    parser.add_argument("--backend", choices=("ros", "legacy", "managed"), default="managed")
-    parser.add_argument("--topic", default="/workcell_status/status")
-    parser.add_argument("--enable-legacy-controls", action="store_true",
-                        help="Enable robot and tool commands for this session")
     parser.add_argument("--models")
     parser.add_argument("--size", default="1540x920", help="Window size WIDTHxHEIGHT")
     if argv is None:
@@ -228,8 +185,6 @@ def main(argv=None):
             last = argv.index("--", first+1) if "--" in argv[first+1:] else len(argv)
             argv = argv[:first] + argv[last+1:]
     args = parser.parse_args(argv)
-    if args.enable_legacy_controls and args.backend not in ("legacy", "managed"):
-        parser.error("--enable-legacy-controls requires --backend legacy or managed")
     try:
         width, height = (int(value) for value in args.size.lower().split("x"))
     except ValueError:
@@ -239,11 +194,8 @@ def main(argv=None):
     app.setStyle("Fusion")
     app.setApplicationName("AnyPlug Control Center")
     app.setStyleSheet(QSS)
-    if args.backend in ("legacy", "managed"):
-        from .legacy import LegacyBackend
-        backend = LegacyBackend(args.enable_legacy_controls, managed=args.backend == "managed")
-    else:
-        backend = RosBackend(args.topic)
+    from .legacy import LegacyBackend
+    backend = LegacyBackend(True, managed=True)
     window = MainWindow(backend, models_path(args.models))
     window.resize(width, height)
     window.show()

@@ -44,11 +44,21 @@ DOBOT_SERVICES = {
     "delta": ("/dobot_bringup_ros2/srv/RelMovLUser", "dobot_msgs_v4/srv/RelMovLUser"),
     "stop": ("/dobot_bringup_ros2/srv/Stop", "dobot_msgs_v4/srv/Stop"),
     "pulsa_joints": ("/dobot_bringup_ros2/srv/RelJointMovJ", "dobot_msgs_v4/srv/RelJointMovJ"),
+    "pulsa_movl": ("/dobot_bringup_ros2/srv/MovL", "dobot_msgs_v4/srv/MovL"),
     "pulsa_speed": ("/dobot_bringup_ros2/srv/VelJ", "dobot_msgs_v4/srv/VelJ"),
     "pulsa_enable": ("/dobot_bringup_ros2/srv/EnableRobot", "dobot_msgs_v4/srv/EnableRobot"),
+    "pulsa_disable": ("/dobot_bringup_ros2/srv/DisableRobot", "dobot_msgs_v4/srv/DisableRobot"),
     "pulsa_clear": ("/dobot_bringup_ros2/srv/ClearError", "dobot_msgs_v4/srv/ClearError"),
+    "pulsa_drag": ("/dobot_bringup_ros2/srv/StartDrag", "dobot_msgs_v4/srv/StartDrag"),
+    "pulsa_stop_drag": ("/dobot_bringup_ros2/srv/StopDrag", "dobot_msgs_v4/srv/StopDrag"),
+    "pulsa_global_speed": ("/dobot_bringup_ros2/srv/SpeedFactor", "dobot_msgs_v4/srv/SpeedFactor"),
 }
-PULSA_MAINTENANCE = {"pulsa_enable": ("Enable robot", 4), "pulsa_clear": ("Clear alarm", 9)}
+PULSA_MAINTENANCE = {
+    "pulsa_enable": ("Enable robot", (4,)), "pulsa_disable": ("Disable robot", (5, 6, 10)),
+    "pulsa_clear": ("Clear alarm", (9,)),
+    "pulsa_drag": ("Start drag", (5,)), "pulsa_stop_drag": ("Stop drag", (6,)),
+}
+PULSA_DASHBOARD = {*PULSA_MAINTENANCE, "pulsa_global_speed"}
 PULSA_MODES = {1: "Initializing", 2: "Brake open", 3: "Powered off", 4: "Disabled",
                5: "Enabled · idle", 6: "Free drive", 7: "Running", 8: "Jogging",
                9: "Alarm", 10: "Paused", 11: "Collision"}
@@ -103,6 +113,22 @@ def joint_targets_deg(text):
         raise ValueError("Joint angles must be numbers in degrees") from None
 
 
+def pose_targets_mm_deg(text):
+    """Parse one copyable line of X,Y,Z millimetres and Rx,Ry,Rz degrees."""
+    parts = text.replace("°", " ").replace(",", " ").split()
+    if len(parts) != 6:
+        raise ValueError("Enter six values: X, Y, Z mm and Rx, Ry, Rz degrees")
+    try:
+        values = tuple(float(part) for part in parts)
+    except ValueError:
+        raise ValueError("Pose values must be numbers: XYZ in mm, RxRyRz in degrees") from None
+    if not all(isfinite(value) for value in values):
+        raise ValueError("Pose values must be finite: XYZ in mm, RxRyRz in degrees")
+    if any(abs(value) > 360 for value in values[3:]):
+        raise ValueError("Rx, Ry, Rz must be within ±360°")
+    return values
+
+
 def pulsa_joint_deltas(targets_deg, current_rad):
     """Absolute degree targets become RelJointMovJ offsets from the current radian feedback."""
     if len(targets_deg) != 6 or len(current_rad) < 6:
@@ -140,6 +166,13 @@ def pulsa_pose(values):
     return (*(value / 1000. for value in values[:3]), *values[3:])
 
 
+def pulsa_pose_mm(values):
+    """Keep Dobot XYZ in millimetres and Rx,Ry,Rz in degrees for the operator display."""
+    if len(values) != 6 or not all(isinstance(value, (int, float)) and isfinite(value) for value in values):
+        return None
+    return tuple(float(value) for value in values)
+
+
 def parse_pulsa_pose(reply):
     if reply.res != 0:
         return None
@@ -149,9 +182,33 @@ def parse_pulsa_pose(reply):
     return pulsa_pose(tuple(float(value) for value in result[1:-1].split(",")))
 
 
+def parse_pulsa_pose_mm(reply):
+    if reply.res != 0:
+        return None
+    result = reply.robot_return.strip()
+    if not (result.startswith("{") and result.endswith("}")):
+        return None
+    return pulsa_pose_mm(tuple(float(value) for value in result[1:-1].split(",")))
+
+
 def fresh(readbacks, name, now, lifetime=1.5):
     item = readbacks.get(name)
     return item[1] if item and now - item[0] < lifetime else None
+
+
+def pulsa_global_speed_percent(value):
+    """Convert Dobot FeedInfo speed_scaling into a 0–100 global speed percent."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not isfinite(number):
+        return None
+    if 0 <= number <= 1:
+        number *= 100
+    if not 0 <= number <= 100:
+        return None
+    return int(round(number))
 
 
 def wrench_values(values):
@@ -225,6 +282,20 @@ def command_payload(key, entry):
         if not 1 <= speed <= 100 or len(deltas) != 6 or any(not isfinite(value) for value in deltas):
             raise ValueError("Joint move must use speed 1–100 and six finite degree offsets")
         return (speed, *deltas)
+    if key == "pulsa_global_speed":
+        ratio = int(entry[0] if isinstance(entry, (tuple, list)) else entry)
+        if not 1 <= ratio <= 100:
+            raise ValueError("Global speed must be 1–100")
+        return (ratio,)
+    if key == "pulsa_movl":
+        speed, *pose = entry
+        speed = int(speed)
+        pose = tuple(float(value) for value in pose)
+        if not 1 <= speed <= 100 or len(pose) != 6 or any(not isfinite(value) for value in pose):
+            raise ValueError("MovL must use speed 1–100 and six finite pose values")
+        if any(abs(value) > 360 for value in pose[3:]):
+            raise ValueError("Rx, Ry, Rz must be within ±360°")
+        return (speed, *pose)
     expected = {"joint": 7, "pose": 7, "delta": 6, "tool_delta": 6}[key]
     values = tuple(float(part.strip()) for part in entry.split(","))
     if len(values) != expected or not all(isfinite(number) for number in values):
@@ -257,13 +328,15 @@ def allowed(key, controls, task_status, readbacks):
     if cabinet is None or cabinet[0]:
         return False
     if key in PULSA_MAINTENANCE:
-        return read("dobot_dashboard") is True and read("dobot_mode") == PULSA_MAINTENANCE[key][1]
+        return read("dobot_dashboard") is True and read("dobot_mode") in PULSA_MAINTENANCE[key][1]
+    if key == "pulsa_global_speed":
+        return read("dobot_dashboard") is True
     if key in ("rgi", "tool_init", "tool_clear"):
         tool = read("tool")
         if tool is None:
             return False
         return key != "rgi" or (tool[2] and tool[3] == 0)
-    if key == "pulsa_joints":
+    if key in ("pulsa_joints", "pulsa_movl"):
         return cabinet[1] and read("joint") is not None
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
 
@@ -349,7 +422,8 @@ class LegacyBackend(Backend):
                 streams = self.camera_sources.get(role, {})
                 devices.append(device(role, "camera", "100E" if berxel else f"D405 · {role}",
                                       "Berxel" if berxel else "RealSense",
-                                      *("depth" if name == "Depth" else "rgb" for name in streams)))
+                                      *("depth" if name == "Depth" else "rgb" for name in streams),
+                                      driver="ROS 2"))
         return Workcell("all-in-one", tuple(devices))
 
     def receive(self):
@@ -406,7 +480,7 @@ class LegacyBackend(Backend):
         self.prepare_control_services()
 
         for name in ("joint", "tcp", "cabinet", "tool", "mode", "dobot_dashboard", "dobot_mode",
-                     "flexiv_wrench", "dobot_wrench", "flexiv_cabinet",
+                     "dobot_speed_scaling", "flexiv_wrench", "dobot_wrench", "flexiv_cabinet",
                      "flexiv_flange", "pulsa_feedback_flange", "pulsa_queried_flange"):
             value = new(name)
             if value:
@@ -422,10 +496,12 @@ class LegacyBackend(Backend):
                 self.stop_pending = False
             elif key != "rgi_stop":
                 self.pending = False
-            if key in ("delta", "pulsa_joints") and not success and self.arm_model() == PULSA:
+            if key in ("delta", "pulsa_joints", "pulsa_movl") and not success and self.arm_model() == PULSA:
                 self.pulsa_motion_error = message
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · {message}"
+            if key == "pulsa_global_speed":
+                self.pulsa_maintenance_reply = f"Set global speed · {message}"
             self.log("INFO" if success else "WARNING", "workcell", key, message)
 
         try:
@@ -533,6 +609,8 @@ class LegacyBackend(Backend):
             mode = LegacyBackend.pulsa_mode(self)
             if mode == 9:
                 return "Pulsa7 reports an alarm. Resolve its cause, then use Clear alarm."
+            if mode == 6:
+                return "Pulsa7 is in free drag. Move the arm by hand, then use Stop drag."
             dashboard = self.readbacks.get("dobot_dashboard")
             if dashboard and monotonic() - dashboard[0] < 1.5 and not dashboard[1]:
                 return "Pulsa7 control not ready. Confirm TCP/IP remote mode and check Driver logs (port 29999)."
@@ -553,7 +631,7 @@ class LegacyBackend(Backend):
             return "Automatic task active or idle state unknown."
         if self.task_busy():
             return "Waypoint task active."
-        motion = {"delta", "pulsa_joints"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
+        motion = {"delta", "pulsa_joints", "pulsa_movl"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
         if not self.endpoints & motion:
             if pulsa:
                 return "Pulsa7 RelMovLUser is unavailable. Check the Dobot driver log."
@@ -562,11 +640,14 @@ class LegacyBackend(Backend):
             return message or self.control_setup_message or "Motion services unavailable. Check task_handle and Driver logs."
         if self.pending:
             return "Waiting for a legacy service reply."
-        return ("Commands go to Pulsa7. Base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
+        return ("Commands go to Pulsa7. Pose targets use MovL; base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
                 "Commands go to the legacy ROS services. Review the event log for controller replies.")
 
     def pulsa_mode(self):
         return fresh(self.readbacks, "dobot_mode", monotonic())
+
+    def pulsa_global_speed(self):
+        return pulsa_global_speed_percent(fresh(self.readbacks, "dobot_speed_scaling", monotonic()))
 
     def arm_readback(self, role):
         if role != ARM:
@@ -651,7 +732,7 @@ class LegacyBackend(Backend):
         self.control_requested = self.request_manager(role, "control")
 
     def ready(self, key):
-        if key in PULSA_MAINTENANCE and self.arm_model() != PULSA:
+        if key in PULSA_DASHBOARD and self.arm_model() != PULSA:
             return False
         role = TOOL if key in ("rgi", "tool_init", "tool_clear", "rgi_stop") else ARM
         device = self.managed_device(role) if self.managed else None
@@ -684,10 +765,12 @@ class LegacyBackend(Backend):
             self.stop_requested.set()
         else:
             self.pending = True
-            if key in ("delta", "pulsa_joints"):
+            if key in ("delta", "pulsa_joints", "pulsa_movl"):
                 self.pulsa_motion_error = ""
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · waiting for controller reply"
+            if key == "pulsa_global_speed":
+                self.pulsa_maintenance_reply = "Set global speed · waiting for controller reply"
             self.command_mailbox.append((key, payload))
         self.changed.emit()
         return True
@@ -781,10 +864,11 @@ class LegacyBackend(Backend):
                 try:
                     values = json.loads(msg.data)
                     record("dobot_mode", int(values["robot_mode"]))
+                    record("dobot_speed_scaling", values.get("speed_scaling"))
                     record("dobot_wrench", wrench_values(values.get("TCP_force")))
                     # The extended feedback layout omits the coordinate-system IDs.
                     default_frames = values.get("userCoordinate") == values.get("toolCoordinate") == 0
-                    record("pulsa_feedback_flange", pulsa_pose(values["tool_vector_actual"]) if default_frames else None)
+                    record("pulsa_feedback_flange", pulsa_pose_mm(values["tool_vector_actual"]) if default_frames else None)
                 except (KeyError, TypeError, ValueError):
                     return
 
@@ -966,7 +1050,7 @@ class LegacyBackend(Backend):
                     if future.done():
                         pose_call = None
                         try:
-                            pose = parse_pulsa_pose(future.result())
+                            pose = parse_pulsa_pose_mm(future.result())
                         except (TypeError, ValueError, RuntimeError):
                             pose = None
                         if pose is not None and self._ros_arm_model() == PULSA:
@@ -1003,7 +1087,7 @@ class LegacyBackend(Backend):
                         d["id"] == role and d["state"] in ("Ready", "External")
                         for d in item[1].get("devices", []))
                 )
-                model_ok = key not in PULSA_MAINTENANCE or self._ros_arm_model() == PULSA
+                model_ok = key not in PULSA_DASHBOARD or self._ros_arm_model() == PULSA
                 if managed_ok and model_ok and not self.stop_pending and not self.task_busy() and allowed(
                         key, self.controls, status, self.incoming):
                     self.request(node, clients, get_service, available, record, key, payload)
@@ -1099,6 +1183,13 @@ class LegacyBackend(Backend):
             elif key == "delta" and type_.endswith("RelMovLUser"):
                 req.a, req.b, req.c, req.d, req.e, req.f = dobot_offsets(payload)
                 req.param_value = ["user=0"]
+            elif key == "pulsa_global_speed":
+                req.ratio = int(payload[0])
+            elif key == "pulsa_movl":
+                speed, pose = int(payload[0]), payload[1:]
+                req.mode = False
+                req.a, req.b, req.c, req.d, req.e, req.f = pose
+                req.param_value = ["user=0", "tool=0", f"v={speed}"]
             elif key in ("delta", "tool_delta"):
                 req.xyz_rxryrz = list(payload)
             elif key == "mode":
@@ -1108,7 +1199,7 @@ class LegacyBackend(Backend):
                 req.position_tolerance, req.rotation_tolerance = 10, 2
             reply_future = client.call_async(req)
             timer = None
-            if key == "stop" or key in PULSA_MAINTENANCE:
+            if key == "stop" or key in PULSA_DASHBOARD:
                 def expired():
                     if not reply_future.done():
                         client.remove_pending_request(reply_future)
@@ -1128,6 +1219,13 @@ class LegacyBackend(Backend):
                         accepted, message = LegacyBackend._pulsa_message(reply)
                         if accepted:
                             message = "Accepted. Waiting for controller mode feedback."
+                        else:
+                            message = f"{message} [res={reply.res}]" if reply.res in (-32001, -32002) else message
+                        record("result", (key, accepted, message))
+                    elif key == "pulsa_global_speed":
+                        accepted, message = LegacyBackend._pulsa_message(reply)
+                        if accepted:
+                            message = f"Accepted. Global speed is {payload[0]}%."
                         else:
                             message = f"{message} [res={reply.res}]" if reply.res in (-32001, -32002) else message
                         record("result", (key, accepted, message))

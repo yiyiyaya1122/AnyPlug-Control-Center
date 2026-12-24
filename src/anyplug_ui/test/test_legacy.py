@@ -11,12 +11,11 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
-from anyplug_ui.backend import MockBackend
 from math import radians
 
 from anyplug_ui.legacy import (
     LegacyBackend, allowed, axis_target, base_step, camera_roles, camera_topics, command_payload, discover_services,
-    dobot_offsets, joint_targets_deg, pulsa_joint_deltas,
+    dobot_offsets, joint_targets_deg, pose_targets_mm_deg, pulsa_global_speed_percent, pulsa_joint_deltas,
 )
 from anyplug_ui.pages import LegacyArmPanel
 from anyplug_ui.widgets import ros_image
@@ -38,6 +37,7 @@ def test_devices_follow_machine_yaml_instead_of_a_fixed_camera_list():
     )
     profile = LegacyBackend.make_profile(backend)
     assert [device.role for device in profile.devices] == ["arm_main", "tool_main", "cam_0", "cam_1"]
+    assert [device.driver for device in profile.devices] == ["ROS 2", "ROS 2", "ROS 2", "ROS 2"]
     assert camera_roles(backend.site_profiles) == ("cam_0", "cam_1")
 
 
@@ -70,17 +70,7 @@ def test_rgb_stride_and_depth_decoding():
     assert image.pixelColor(1, 0).red() > 0
 
 
-def test_mock_two_axes_and_legacy_command_gating():
-    app = QApplication.instance() or QApplication([])
-    backend = MockBackend(interval=0)
-    assert backend.command_axis("tool_main", "line", 300)
-    assert backend.command_axis("tool_main", "rotation", 90)
-    backend.tick(1)
-    line, rotary = backend.tool_axes["tool_main"]
-    assert line < 1000 and rotary > 0
-    assert backend.command_axis("tool_main", "stop_rotation", 0)
-    backend.tick(1)
-    assert backend.tool_axes["tool_main"] == (300, rotary)
+def test_legacy_command_gating():
     assert axis_target("line", 300) == (300, 10024)
     assert axis_target("rotation", 90) == (-1, 90)
     assert axis_target("stop_rotation", 0) == (-1, 1024)
@@ -88,6 +78,13 @@ def test_mock_two_axes_and_legacy_command_gating():
         command_payload("joint", "nan,0,0,0,0,0,0")
     with pytest.raises(ValueError):
         command_payload("pose", "0,0,0,0,0,0,2")
+    assert command_payload("pulsa_global_speed", (30,)) == (30,)
+    with pytest.raises(ValueError):
+        command_payload("pulsa_global_speed", (0,))
+    assert pulsa_global_speed_percent(20) == 20
+    assert pulsa_global_speed_percent(20.4) == 20
+    assert pulsa_global_speed_percent(0.2) == 20
+    assert pulsa_global_speed_percent("bad") is None
     timestamp = monotonic()
     readbacks = {"cabinet": (timestamp, (False, True)), "joint": (timestamp, ((0,)*7, (), ())),
                  "tool": (timestamp, (300, 90, True, 0))}
@@ -234,14 +231,40 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         mode = 5
         return response
 
+    def disable(_request, response):
+        nonlocal mode
+        calls.append("disable")
+        mode = 4
+        return response
+
+    def start_drag(_request, response):
+        nonlocal mode
+        calls.append("start_drag")
+        mode = 6
+        return response
+
+    def stop_drag(_request, response):
+        nonlocal mode
+        calls.append("stop_drag")
+        mode = 5
+        return response
+
     def get_pose(request, response):
         calls.append((request.user, request.tool))
         response.robot_return = "{320.0,12.0,425.0,180.0,0.0,90.0}"
         return response
 
+    def speed_factor(request, response):
+        calls.append(("speed_factor", request.ratio))
+        return response
+
     node.create_service(srv.ClearError, prefix + "/srv/ClearError", clear)
     node.create_service(srv.EnableRobot, prefix + "/srv/EnableRobot", enable)
+    node.create_service(srv.DisableRobot, prefix + "/srv/DisableRobot", disable)
+    node.create_service(srv.StartDrag, prefix + "/srv/StartDrag", start_drag)
+    node.create_service(srv.StopDrag, prefix + "/srv/StopDrag", stop_drag)
     node.create_service(srv.GetPose, prefix + "/srv/GetPose", get_pose)
+    node.create_service(srv.SpeedFactor, prefix + "/srv/SpeedFactor", speed_factor)
     backend = LegacyBackend(controls=True, managed=True)
     backend.robot_state_visible = True
 
@@ -249,7 +272,7 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         end = monotonic() + 10.
         while monotonic() < end and not predicate():
             manager.publish(String(data=json.dumps(snapshot)))
-            feed.publish(String(data=json.dumps({"robot_mode": mode, **wrench_feed})))
+            feed.publish(String(data=json.dumps({"robot_mode": mode, "speed_scaling": 20, **wrench_feed})))
             status.publish(msgs.RobotStatus(is_connected=True, is_enable=mode == 5))
             joints.publish(JointState(position=[.1]*6))
             executor.spin_once(timeout_sec=.012)
@@ -258,6 +281,7 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
 
     try:
         wait(lambda: backend.pulsa_mode() == 9 and "pulsa_clear" in backend.endpoints)
+        wait(lambda: backend.pulsa_global_speed() == 20)
         wait(lambda: backend.ready("pulsa_clear"))
         assert not backend.ready("pulsa_enable")
         assert backend.execute("pulsa_clear")
@@ -266,10 +290,30 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         assert backend.execute("pulsa_enable")
         wait(lambda: backend.pulsa_mode() == 5 and not backend.pending and "arm_main" in backend.flange)
         assert [call for call in calls if isinstance(call, str)] == ["clear", "enable"]
+        wait(lambda: backend.ready("pulsa_global_speed"))
+        assert backend.execute("pulsa_global_speed", (30,))
+        wait(lambda: ("speed_factor", 30) in calls and not backend.pending)
+        assert "30%" in backend.pulsa_maintenance_reply
         assert (0, 0) in calls
-        assert backend.flange["arm_main"] == ("Dobot user 0", "Rx,Ry,Rz °", (.32, .012, .425, 180., 0., 90.))
+        assert backend.flange["arm_main"] == ("Dobot user 0", "Rx,Ry,Rz °", (320., 12., 425., 180., 0., 90.))
         assert "Accepted" in backend.pulsa_maintenance_reply
         assert backend.arm_readback("arm_main").status == "enabled_idle"
+        wait(lambda: backend.ready("pulsa_disable") and backend.ready("pulsa_drag"))
+        assert not backend.ready("pulsa_enable")
+        assert not backend.ready("pulsa_stop_drag")
+        assert backend.execute("pulsa_drag")
+        wait(lambda: backend.pulsa_mode() == 6 and backend.ready("pulsa_stop_drag"))
+        assert not backend.ready("pulsa_drag")
+        assert backend.ready("pulsa_disable")
+        assert backend.arm_readback("arm_main").mode == "free_drive"
+        assert "Stop drag" in backend.arm_control_reason()
+        assert backend.execute("pulsa_stop_drag")
+        wait(lambda: backend.pulsa_mode() == 5 and backend.ready("pulsa_drag"))
+        assert backend.execute("pulsa_disable")
+        wait(lambda: backend.pulsa_mode() == 4 and backend.ready("pulsa_enable"))
+        assert not backend.ready("pulsa_disable")
+        assert [call for call in calls if isinstance(call, str)] == [
+            "clear", "enable", "start_drag", "stop_drag", "disable"]
         mode = 7
         wait(lambda: backend.arm_readback("arm_main").status == "running")
         running = backend.arm_readback("arm_main")
@@ -343,6 +387,26 @@ def test_pulsa_steps_use_the_cr_relative_move_service():
     assert pulsa["delta"][0].endswith("/RelMovLUser")
     assert flexiv["delta"][0].endswith("/arm_movel")
     assert "stop" not in flexiv
+    drag_services = {
+        **services,
+        "/dobot_bringup_ros2/srv/EnableRobot": ("dobot_msgs_v4/srv/EnableRobot",),
+        "/dobot_bringup_ros2/srv/DisableRobot": ("dobot_msgs_v4/srv/DisableRobot",),
+        "/dobot_bringup_ros2/srv/StartDrag": ("dobot_msgs_v4/srv/StartDrag",),
+        "/dobot_bringup_ros2/srv/StopDrag": ("dobot_msgs_v4/srv/StopDrag",),
+        "/dobot_bringup_ros2/srv/SpeedFactor": ("dobot_msgs_v4/srv/SpeedFactor",),
+    }
+    dragged = discover_services(drag_services, "dobot_pulsa7")
+    assert dragged["pulsa_enable"][0].endswith("/EnableRobot")
+    assert dragged["pulsa_disable"][0].endswith("/DisableRobot")
+    assert dragged["pulsa_drag"][0].endswith("/StartDrag")
+    assert dragged["pulsa_stop_drag"][0].endswith("/StopDrag")
+    assert dragged["pulsa_global_speed"][0].endswith("/SpeedFactor")
+    assert "pulsa_drag" not in discover_services(drag_services, "flexiv_rizon4")
+    assert "pulsa_global_speed" not in discover_services(drag_services, "flexiv_rizon4")
+    assert "pulsa_disable" not in discover_services(drag_services, "flexiv_rizon4")
+    movl_services = {**services, "/dobot_bringup_ros2/srv/MovL": ("dobot_msgs_v4/srv/MovL",)}
+    assert discover_services(movl_services, "dobot_pulsa7")["pulsa_movl"][0].endswith("/MovL")
+    assert "pulsa_movl" not in discover_services(movl_services, "flexiv_rizon4")
 
 
 def test_pulsa_joint_angles_are_sent_relative_to_feedback():
@@ -388,6 +452,11 @@ def test_pulsa_joint_angles_are_sent_relative_to_feedback():
     app.processEvents()
     assert panel.joint_box.isVisible()
     assert not panel.flexiv_box.isVisible()
+    assert panel.pulsa_maintenance.isVisible()
+    assert panel.buttons["pulsa_enable"].isVisible()
+    assert panel.buttons["pulsa_disable"].isVisible()
+    assert panel.buttons["pulsa_drag"].isVisible()
+    assert panel.buttons["pulsa_stop_drag"].isVisible()
     assert panel.nudges[("x", 1)].isVisible()
     assert panel.buttons["stop"].isVisible()
     panel.joint_line.setText("5, -20, 40, 0, 30, 10")
@@ -402,6 +471,93 @@ def test_pulsa_joint_angles_are_sent_relative_to_feedback():
     QTest.mouseClick(panel.buttons["pulsa_joints"], Qt.LeftButton)
     assert len(calls) == 2
     assert "six joint angles" in panel.joint_note
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def test_pulsa_global_speed_requires_warning_confirmation(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Fake:
+        def execute(self, key, entry=None):
+            calls.append((key, entry))
+            return True
+
+        def ready(self, key):
+            return key == "pulsa_global_speed"
+
+        def arm_model(self):
+            return "dobot_pulsa7"
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {}
+        pulsa_maintenance_reply = ""
+
+    panel = LegacyArmPanel(Fake())
+    panel.show()
+    app.processEvents()
+    panel.refresh()
+    assert panel.global_speed.isVisible()
+    assert panel.buttons["pulsa_global_speed"].isVisible()
+    panel.global_speed.setValue(35)
+    monkeypatch.setattr("anyplug_ui.pages.confirm_global_speed", lambda *_args, **_kwargs: False)
+    QTest.mouseClick(panel.buttons["pulsa_global_speed"], Qt.LeftButton)
+    assert calls == []
+    monkeypatch.setattr("anyplug_ui.pages.confirm_global_speed", lambda *_args, **_kwargs: True)
+    QTest.mouseClick(panel.buttons["pulsa_global_speed"], Qt.LeftButton)
+    assert calls == [("pulsa_global_speed", (35,))]
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
+
+
+def test_pulsa_pose_line_sends_movl_in_mm_and_degrees():
+    target = (450., -30., 400., -90., 0., -90.)
+    assert pose_targets_mm_deg("450, -30, 400, -90, 0, -90") == target
+    assert pose_targets_mm_deg("450 -30 400 -90 0 -90") == target
+    assert command_payload("pulsa_movl", (10, *target)) == (10, *target)
+    with pytest.raises(ValueError):
+        pose_targets_mm_deg("450, -30, 400")
+    with pytest.raises(ValueError):
+        command_payload("pulsa_movl", (10, 450, -30, 400, -90, 0, 400))
+
+    app = QApplication.instance() or QApplication([])
+    calls = []
+
+    class Fake:
+        flange = {"arm_main": ("Dobot user 0", "Rx,Ry,Rz °", (450., -30., 400., -90., 0., -90.))}
+
+        def execute(self, key, entry=None):
+            calls.append((key, entry))
+            return True
+
+        def ready(self, key):
+            return key == "pulsa_movl"
+
+        def arm_model(self):
+            return "dobot_pulsa7"
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {}
+
+    panel = LegacyArmPanel(Fake())
+    panel.resize(280, 980)
+    panel.show()
+    app.processEvents()
+    assert panel.buttons["pulsa_movl"].isVisible()
+    panel.pose_line.setText("450, -30, 400, -90, 0, -90")
+    QTest.mouseClick(panel.buttons["pulsa_movl"], Qt.LeftButton)
+    assert calls == [("pulsa_movl", (10, *target))]
+    panel.pose_line.setText("1, 2")
+    QTest.mouseClick(panel.buttons["pulsa_movl"], Qt.LeftButton)
+    assert len(calls) == 1
+    assert "six values" in panel.pose_note
     panel.close()
     panel.deleteLater()
     app.processEvents()
@@ -435,6 +591,12 @@ def test_motion_panel_shows_only_the_configured_arm_model():
     panel.refresh()
     assert panel.joint_box.isVisible()
     assert not panel.flexiv_box.isVisible()
+    assert panel.pulsa_maintenance.isVisible()
+    assert panel.buttons["pulsa_enable"].text() == "Enable robot"
+    assert panel.buttons["pulsa_disable"].text() == "Disable robot"
+    assert panel.buttons["pulsa_drag"].text() == "Start drag"
+    assert panel.buttons["pulsa_stop_drag"].text() == "Stop drag"
+    assert panel.buttons["pulsa_movl"].text() == "Move to pose"
     backend.model = "future_arm"
     panel.refresh()
     assert not panel.joint_box.isVisible()
@@ -447,7 +609,7 @@ def test_motion_panel_shows_only_the_configured_arm_model():
 
 def test_offline_stop_requires_confirmation_but_configuration_stays_available(monkeypatch):
     from PyQt5.QtCore import QObject, pyqtSignal
-    from PyQt5.QtWidgets import QComboBox, QMessageBox
+    from PyQt5.QtWidgets import QComboBox
     from anyplug_ui.managed import ManagedDevicePanel
 
     app = QApplication.instance() or QApplication([])
@@ -479,10 +641,10 @@ def test_offline_stop_requires_confirmation_but_configuration_stays_available(mo
     assert panel.buttons["stop"].isEnabled()
     assert not panel.buttons["restart"].isEnabled()
     assert "Next start: Flexiv Rizon 4" in panel.detail.text()
-    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.No)
+    monkeypatch.setattr("anyplug_ui.managed.confirm", lambda *_args, **_kwargs: False)
     panel.buttons["stop"].click()
     assert not calls
-    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    monkeypatch.setattr("anyplug_ui.managed.confirm", lambda *_args, **_kwargs: True)
     panel.buttons["stop"].click()
     assert calls == [("arm_main", "stop_disconnected")]
     panel.close()
@@ -519,8 +681,6 @@ def test_managed_toolbar_has_one_robot_action(monkeypatch, tmp_path):
         assert not hasattr(window, "mode_chip")
         assert "MANAGED" not in window.foot.text()
         assert "MANAGED" not in window.state_chip.text()
-        assert window.profile_box.isHidden()
-        assert window.workcell_label.isHidden()
         assert window.pages["Settings"].workcell.isHidden()
         assert not window.stop.isEnabled()
         backend.endpoints.add("stop")
@@ -530,9 +690,8 @@ def test_managed_toolbar_has_one_robot_action(monkeypatch, tmp_path):
         window.stop.click()
         assert backend.stop_requested.is_set()
         window.navigate("Tasks")
-        for name, button in (("Conveyor", "run"), ("Diagnostics", "trigger_fault")):
-            page = window.pages[name]
-            assert not getattr(page, button).isVisibleTo(page)
+        assert not hasattr(window.pages["Conveyor"], "run")
+        assert not hasattr(window.pages["Diagnostics"], "trigger_fault")
         window.navigate("Robot")
         assert backend.control_role == "arm_main"
     finally:
@@ -570,12 +729,11 @@ def test_managed_control_services_are_prepared_once_for_the_selected_device(monk
 
 
 def test_tasks_page_uses_catalog_and_unified_action_backend(monkeypatch, tmp_path):
-    from PyQt5.QtWidgets import QMessageBox
     from anyplug_ui.app import MainWindow
 
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
-    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.Yes)
+    monkeypatch.setattr("anyplug_ui.pages.confirm", lambda *_args, **_kwargs: True)
     backend = LegacyBackend(controls=True, managed=True)
     window = MainWindow(backend, tmp_path)
     try:

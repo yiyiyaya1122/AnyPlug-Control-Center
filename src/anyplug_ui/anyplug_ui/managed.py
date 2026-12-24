@@ -1,11 +1,11 @@
 """Small configuration UI shared by the Robot, Tool and Camera pages."""
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit,
+    QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from .widgets import label, row, set_chip
+from .widgets import CardDialog, alert, confirm, label, row, set_chip, show_detail
 
 
 TONES = {
@@ -28,11 +28,9 @@ def model_catalog(snapshot):
     return MODELS, notice
 
 
-class ConfigurationDialog(QDialog):
+class ConfigurationDialog(CardDialog):
     def __init__(self, models, device, parent=None, notice=""):
-        super().__init__(parent)
-        self.setWindowTitle(f"Configure {device['label']}")
-        self.setMinimumWidth(460)
+        super().__init__(parent, f"Configure {device['label']}", width=460)
         self.models = models
         self.saved = device.get("saved") or {}
         self.model = QComboBox()
@@ -43,18 +41,15 @@ class ConfigurationDialog(QDialog):
                 self.model.addItem(schema["label"], key)
         popup = self.model.view()
         popup.setStyleSheet("background: #121a22; color: #f4f8fb; selection-background-color: #1d6f84; selection-color: #ffffff;")
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 16)
-        layout.setSpacing(12)
         if notice:
-            layout.addWidget(label(notice, "muted", wrap=True))
-        layout.addLayout(row(label("Manufacturer / Model"), self.model))
+            self.add_widget(label(notice, "muted", wrap=True))
+        self.add_layout(row(label("Manufacturer / Model"), self.model))
         self.form = QFormLayout()
-        layout.addLayout(self.form)
-        controls = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        controls.accepted.connect(self.accept)
-        controls.rejected.connect(self.reject)
-        layout.addWidget(controls)
+        self.form.setContentsMargins(0, 0, 0, 0)
+        self.form.setSpacing(8)
+        self.form.setHorizontalSpacing(12)
+        self.add_layout(self.form)
+        self.set_buttons(("Save", self.accept), ("Cancel", self.reject), False)
         self.fields = {}
         index = self.model.findData(self.saved.get("model"))
         if index >= 0:
@@ -103,6 +98,7 @@ class ManagedDevicePanel(QWidget):
             ("save", "Configure"), ("start", "Start driver"), ("stop", "Stop driver"),
             ("restart", "Restart"), ("log", "Driver log"))}
         for name, button in self.buttons.items():
+            button.setCursor(Qt.PointingHandCursor)
             button.clicked.connect(lambda _, operation=name: self.invoke(operation))
         self.buttons["start"].setObjectName("primary")
         self.buttons["stop"].setObjectName("stop")
@@ -110,8 +106,9 @@ class ManagedDevicePanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(5)
-        layout.addLayout(row(self.state, *self.buttons.values(), None))
-        layout.addWidget(self.detail)
+        self.detail.setWordWrap(True)
+        self.detail.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        layout.addLayout(row(self.state, self.detail, None, *self.buttons.values()))
         selector.currentIndexChanged.connect(self.refresh)
         backend.changed.connect(self.refresh)
         backend.manager_reply.connect(self.reply)
@@ -164,19 +161,17 @@ class ManagedDevicePanel(QWidget):
             if dialog.exec_() == QDialog.Accepted:
                 backend.request_manager(device["id"], operation, dialog.model.currentData(), dialog.configuration())
         elif operation == "stop" and device.get("stop_requires_confirmation"):
-            if QMessageBox.question(
+            if confirm(
                 self, "Stop disconnected robot driver",
                 "Robot feedback is unavailable. Verify on site that the arm is stationary and the task is stopped. "
                 "This closes the driver process. Use the physical stop controls if motion needs to be stopped.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            ) == QMessageBox.Yes:
+            ):
                 backend.request_manager(device["id"], "stop_disconnected")
         elif operation in ("start", "restart") and device["kind"] in ("arm", "tool"):
-            if QMessageBox.question(
+            if confirm(
                 self, "Start actuator driver",
                 "The driver can initialize or enable the connected device. Confirm site authorization.",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-            ) == QMessageBox.Yes:
+            ):
                 backend.request_manager(device["id"], operation)
         else:
             backend.request_manager(device["id"], operation)
@@ -185,11 +180,6 @@ class ManagedDevicePanel(QWidget):
         if role != self.selected() or not self.isVisible():
             return
         if operation == "log":
-            viewer = QMessageBox(self)
-            viewer.setWindowTitle("Driver log")
-            viewer.setTextFormat(Qt.PlainText)
-            viewer.setText("Recent driver output" if accepted else "Could not read log")
-            viewer.setDetailedText(message)
-            viewer.exec_()
+            show_detail(self, "Driver log", "Recent driver output" if accepted else "Could not read log", message)
         elif not accepted:
-            QMessageBox.warning(self, "Device operation failed", message)
+            alert(self, "Device operation failed", message)

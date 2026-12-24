@@ -529,8 +529,7 @@ class RobotScene(QWidget):
         else:
             surface = any(mesh[0][1] for part in self.parts.values() for mesh in part.meshes)
             asset_label = "Mesh surface" if surface else "Convex preview"
-        status = f"{asset_label} · Mock station" if self.mode.startswith("MOCK") else (
-            f"{asset_label} · Live joint feedback" if self.positions else f"{asset_label} · No joint feedback")
+        status = f"{asset_label} · Live joint feedback" if self.positions else f"{asset_label} · No joint feedback"
         if self.pending is not None:
             status = "Loading model geometry"
         elif not self.parts:

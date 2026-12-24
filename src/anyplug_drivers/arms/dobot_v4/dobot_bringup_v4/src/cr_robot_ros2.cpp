@@ -314,6 +314,8 @@ void CRRobotRos2::pubFeedBackInfo()
             root["robot_mode"] = realTimeData->robot_mode;
             root["controller_timer"] = realTimeData->controller_timer;
             root["test_value"] = realTimeData->test_value;
+            // Offset 64 is inside the V4 header already copied from the 1680-byte PULSA frame.
+            root["speed_scaling"] = realTimeData->speed_scaling;
             for (std::size_t i = 0; i < 6; ++i)
             {
                 root["q_actual"].push_back(static_cast<double>(realTimeData->q_actual[i]));

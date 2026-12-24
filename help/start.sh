@@ -90,10 +90,8 @@ initialize_pane() {
 }
 
 open_ui() {
-    local controls="$1" pane
-    shift
-    local ui=(ros2 run anyplug_ui control_center --backend managed)
-    [[ "$controls" == true ]] && ui+=(--enable-legacy-controls)
+    local pane
+    local ui=(ros2 run anyplug_ui control_center)
     pane="$(tmux list-panes -s -t "$target" -F '#{window_name} #{pane_id} #{pane_dead}' |
         awk '$1 == "control_center" && $3 == 1 {print $2; exit}')"
     if [[ -z "$pane" ]]; then
@@ -201,7 +199,7 @@ PY
         -p "state_dir:=$state_dir" -p "machine_yaml:=$machine_yaml" -p "auto_start:=$auto_start"
     python3 "$script_dir/session_control.py" ready "$ANYPLUG_TMUX_TOKEN" 12 >/dev/null ||
         fail "Check the device_manager window with help/start.sh attach."
-    open_ui "$controls"
+    open_ui
     if ((${#task_server[@]})); then
         pane="$(tmux new-window -d -P -F '#{pane_id}' -t "$target:" -n task_server sleep infinity)"
         initialize_pane "$pane" "${task_server[@]}"
@@ -237,7 +235,6 @@ case "$mode" in
         ;;
     ui-only)
         session_exists || fail "No running tmux session: $session"
-        controls="$(tmux show-environment -t "$target" ANYPLUG_CONTROLS)"
-        open_ui "${controls#*=}" "$@"
+        open_ui "$@"
         ;;
 esac

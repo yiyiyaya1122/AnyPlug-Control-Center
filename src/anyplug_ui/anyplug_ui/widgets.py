@@ -1,13 +1,11 @@
 import csv
-from math import cos, sin
 from pathlib import Path
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter, QPainterPath, QPen
-import numpy as np
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
+    QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QTreeView, QVBoxLayout, QWidget,
 )
 
 AXES = ("Fx", "Fy", "Fz", "Mx", "My", "Mz")
@@ -138,8 +136,7 @@ class Events(QWidget):
             self.view.scrollToBottom()
 
     def export(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export event log", "anyplug-events.csv", "CSV (*.csv)", options=QFileDialog.DontUseNativeDialog)
+        path = choose_save_file(self, "Export event log", "anyplug-events.csv", "CSV (*.csv)")
         if path:
             try:
                 with Path(path).open("w", newline="", encoding="utf-8") as file:
@@ -147,7 +144,7 @@ class Events(QWidget):
                     writer.writerow(["time", "level", "device", "module", "message"])
                     writer.writerows(self.filtered())
             except OSError as error:
-                QMessageBox.warning(self, "Export failed", str(error))
+                alert(self, "Export failed", str(error))
 
 
 class WrenchPlot(QWidget):
@@ -206,76 +203,13 @@ class WrenchPlot(QWidget):
             painter.drawPath(path)
 
 
-def mock_camera_frame(width, height, role, stream, phase, overlay):
-    """Paint a lit washer/socket view so Mock cameras read as a workcell, not a diagram."""
-    width, height = max(2, int(width)), max(2, int(height))
-    yy, xx = np.mgrid[0:height, 0:width]
-    nx = xx / max(width - 1, 1)
-    ny = yy / max(height - 1, 1)
-    drift = 18 * sin(phase * 0.9 + (1.7 if "global" in role else 0.0))
-    rgb = np.zeros((height, width, 3), dtype=np.float32)
-    rgb[..., 0] = 42 + 26 * ny
-    rgb[..., 1] = 48 + 28 * ny
-    rgb[..., 2] = 54 + 30 * ny
-    belt = (ny > 0.70) & (ny < 0.94)
-    rgb[belt] = (26, 28, 30)
-    rgb[belt] += (8 * np.sin((nx[belt] * width + phase * 18) * 0.08))[:, None]
-    panel = (nx > 0.16) & (nx < 0.84) & (ny > 0.12) & (ny < 0.74)
-    shade = 0.82 + 0.18 * (1 - ny) + 0.06 * (0.5 - nx)
-    rgb[panel] = np.stack((222 * shade[panel], 224 * shade[panel], 226 * shade[panel]), axis=-1)
-    door_x, door_y = width * 0.50 + drift, height * 0.48
-    radius = min(width, height) * 0.20
-    dist = np.sqrt((xx - door_x) ** 2 + (yy - door_y) ** 2)
-    ring = (dist < radius + 10) & (dist >= radius)
-    door = dist < radius
-    rgb[ring] = (176, 180, 184)
-    glass = 16 + 55 * np.clip(1 - dist / radius, 0, 1) + 18 * np.clip((door_x - xx) / radius, 0, 1)
-    rgb[door] = np.stack((glass[door] * 0.55, glass[door] * 0.7, glass[door] * 0.9), axis=-1)
-    plate = (np.abs(xx - door_x) < width * 0.085) & (np.abs(yy - door_y) < height * 0.075)
-    rgb[plate] = (206, 198, 176)
-    for hole in (-width * 0.028, width * 0.028):
-        socket = (xx - (door_x + hole)) ** 2 + ((yy - door_y) * 1.15) ** 2 < (min(width, height) * 0.018) ** 2
-        rgb[socket] = (22, 18, 16)
-        highlight = (xx - (door_x + hole - 4)) ** 2 + ((yy - (door_y - 3)) * 1.15) ** 2 < (min(width, height) * 0.006) ** 2
-        rgb[highlight] = (110, 98, 78)
-    noise = np.random.default_rng(int(phase * 20) % 1000).normal(0, 2.4, rgb.shape)
-    rgb = np.clip(rgb + noise, 0, 255)
-    vignette = 1 - 0.22 * ((nx - 0.5) ** 2 + (ny - 0.5) ** 2)
-    rgb *= vignette[..., None]
-    if stream == "Depth":
-        depth = 70 + 110 * ny + 40 * door.astype(np.float32) + 25 * plate.astype(np.float32)
-        rgb = np.stack((40 + depth * 0.15, 70 + depth * 0.45, 90 + depth * 0.7), axis=-1)
-    elif stream == "Point cloud":
-        rgb[:] = (12, 16, 20)
-        step = max(6, width // 90)
-        for y in range(step, height - step, step):
-            for x in range(step, width - step, step):
-                dist = ((x - width * 0.5 - drift) ** 2 / width ** 2 + (y / height - 0.5) ** 2) ** 0.5
-                color = np.array([40 + 180 * dist, 190 - 80 * dist, 210 - 40 * dist])
-                rgb[y:y + 2, x:x + 2] = np.clip(color, 0, 255)
-    image = np.ascontiguousarray(rgb.astype(np.uint8))
-    frame = QImage(image.data, width, height, 3 * width, QImage.Format_RGB888).copy()
-    if overlay and stream == "RGB":
-        painter = QPainter(frame)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#8df0c0"), 2))
-        painter.setBrush(Qt.NoBrush)
-        box_w, box_h = width * 0.20, height * 0.18
-        painter.drawRect(QRectF(width * 0.50 + drift - box_w / 2, height * 0.48 - box_h / 2, box_w, box_h))
-        painter.setPen(QColor("#8df0c0"))
-        painter.drawText(QPointF(width * 0.50 + drift - box_w / 2, height * 0.48 - box_h / 2 - 6), "Socket")
-        painter.end()
-    return frame
-
-
 class CameraPreview(QWidget):
-    """Render a moving synthetic image on demand; no camera is opened."""
+    """Show the selected ROS camera stream."""
     def __init__(self):
         super().__init__()
         self.setMinimumSize(250, 170)
         self.device = None
-        self.telemetry = False
-        self.stream, self.phase = "RGB", 0.
+        self.stream = "RGB"
         self.overlay = True
         self._last_frame = None
         self._image = None
@@ -290,9 +224,11 @@ class CameraPreview(QWidget):
         if self.isVisible():
             self.update()
 
-    def present(self, device, stream, phase, available):
+    def present(self, device, stream):
         self.live = False
-        self.device, self.stream, self.phase, self.telemetry = device, stream, phase, available
+        self.device, self.stream = device, stream
+        self._last_frame = None
+        self._image = None
         if self.isVisible():
             self.update()
 
@@ -314,20 +250,12 @@ class CameraPreview(QWidget):
                 painter.setPen(QColor("#73e2ee"))
                 painter.drawText(14, 25, f"ROS  /  {self.device.role}  /  {self.stream}")
             return
-        if not self.device or not self.telemetry:
-            painter.setPen(QColor("#9aabbb"))
-            painter.drawText(self.rect(), Qt.AlignCenter, "No camera frames")
-            return
-        image = mock_camera_frame(self.width(), self.height(), self.device.role, self.stream,
-                                  self.phase, self.overlay)
-        painter.drawImage(self.rect(), image)
-        painter.setFont(QFont("DejaVu Sans Mono", 9))
-        painter.setPen(QColor("#73e2ee"))
-        painter.drawText(14, 23, f"MOCK FRAME  /  {self.device.role}  /  {self.stream.upper()}")
+        painter.setPen(QColor("#9aabbb"))
+        painter.drawText(self.rect(), Qt.AlignCenter, "No camera frames")
 
 
 class ToolPreview(QWidget):
-    """Schematic of the selected tool's Mock command state."""
+    """Schematic of the selected tool state."""
     def __init__(self):
         super().__init__()
         self.kind, self.value = "", None
@@ -386,7 +314,7 @@ class ToolPreview(QWidget):
                 painter.restore()
         painter.setFont(QFont("DejaVu Sans Mono", 9))
         painter.drawText(QRectF(-108, -26, 216, 18), Qt.AlignCenter, self.kind.upper())
-        painter.drawText(QRectF(-108, 80, 216, 18), Qt.AlignCenter, "MOCK COMMAND STATE")
+        painter.drawText(QRectF(-108, 80, 216, 18), Qt.AlignCenter, "TOOL STATE")
 
 
 def ros_image(message, stream):
@@ -423,3 +351,148 @@ def ros_image(message, stream):
         return QImage()
     image = QImage(data, width, height, stride, image_format).copy()
     return image.rgbSwapped() if encoding == "bgra8" else image
+
+
+def dialog_button(title, callback, primary=False):
+    button = QPushButton(title, objectName="primary" if primary else "")
+    button.setCursor(Qt.PointingHandCursor)
+    button.clicked.connect(callback)
+    return button
+
+
+class CardDialog(QDialog):
+    def __init__(self, parent, title, chip="", chip_tone="", width=368):
+        super().__init__(parent)
+        self.setObjectName("cardDialog")
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._drag = None
+        heading = label(title, "section")
+        if chip:
+            badge = label(chip, "chip")
+            set_chip(badge, chip, chip_tone)
+            header = row(heading, None, badge)
+        else:
+            header = row(heading, None)
+        self.body = column(header, spacing=8)
+        self.card = QFrame(objectName="dialogCard")
+        self.card.setLayout(self.body)
+        self.body.setContentsMargins(18, 16, 18, 16)
+        self.setLayout(column(self.card))
+        self.setFixedWidth(width)
+
+    def add_widget(self, widget):
+        self.body.addWidget(widget)
+
+    def add_layout(self, layout):
+        self.body.addLayout(layout)
+
+    def set_buttons(self, primary, secondary=None, default_secondary=True):
+        yes = dialog_button(primary[0], primary[1], True)
+        if secondary is None:
+            buttons = row(yes, None)
+        else:
+            no = dialog_button(secondary[0], secondary[1])
+            if default_secondary:
+                no.setDefault(True)
+                no.setAutoDefault(True)
+            else:
+                yes.setDefault(True)
+                yes.setAutoDefault(True)
+            buttons = row(yes, no)
+            buttons.setStretch(0, 1)
+            buttons.setStretch(1, 1)
+        self.add_layout(buttons)
+        return yes
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag = event.globalPos() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPos() - self._drag)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+        super().mouseReleaseEvent(event)
+
+
+def confirm(parent, title, message, yes="Yes", no="No", chip="Warning", tone="warn"):
+    dialog = CardDialog(parent, title, chip, tone, 400)
+    dialog.add_widget(label(message, "muted", wrap=True))
+    dialog.set_buttons((yes, dialog.accept), (no, dialog.reject))
+    return dialog.exec_() == QDialog.Accepted
+
+
+def alert(parent, title, message, chip="Error", tone="bad"):
+    dialog = CardDialog(parent, title, chip, tone, 400)
+    dialog.add_widget(label(message, "muted", wrap=True))
+    dialog.set_buttons(("OK", dialog.accept))
+    dialog.exec_()
+
+
+def show_detail(parent, title, message, detail=""):
+    dialog = CardDialog(parent, title, width=520)
+    dialog.add_widget(label(message, "muted", wrap=True))
+    if detail:
+        view = QPlainTextEdit(detail)
+        view.setReadOnly(True)
+        view.setMinimumHeight(220)
+        dialog.add_widget(view)
+    dialog.set_buttons(("Close", dialog.accept))
+    dialog.exec_()
+
+
+class FileCardDialog(CardDialog):
+    def __init__(self, parent, title, start, filters, save=False):
+        super().__init__(parent, title, width=760)
+        self.picker = QFileDialog(self.card, title, start, filters)
+        self.picker.setOption(QFileDialog.DontUseNativeDialog, True)
+        self.picker.setWindowFlags(Qt.Widget)
+        self.picker.setAcceptMode(QFileDialog.AcceptSave if save else QFileDialog.AcceptOpen)
+        self.picker.setFileMode(QFileDialog.AnyFile if save else QFileDialog.ExistingFile)
+        for box in self.picker.findChildren(QDialogButtonBox):
+            box.hide()
+        for button in self.picker.findChildren(QPushButton):
+            if button.text().replace("&", "") in ("Open", "Save", "Cancel"):
+                button.hide()
+        tree = self.picker.findChild(QTreeView)
+        if tree is not None:
+            tree.header().setStretchLastSection(False)
+            tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+            tree.setColumnWidth(1, 88)
+            tree.setColumnWidth(2, 92)
+            tree.setColumnWidth(3, 168)
+        self.picker.setMinimumHeight(320)
+        self.add_widget(self.picker)
+        self.set_buttons(("Save" if save else "Open", self.accept_file), ("Cancel", self.reject), False)
+        self.picker.fileSelected.connect(lambda _path: self.accept_file())
+
+    def accept_file(self):
+        files = [path for path in self.picker.selectedFiles() if path]
+        if not files:
+            edits = self.picker.findChildren(QLineEdit)
+            typed = edits[0].text().strip() if edits else ""
+            if typed:
+                files = [typed]
+        if files:
+            self.selected = files[0]
+            self.accept()
+
+    def selected_path(self):
+        return getattr(self, "selected", "")
+
+
+def choose_open_file(parent, title, start, filters):
+    dialog = FileCardDialog(parent, title, start, filters, save=False)
+    return dialog.selected_path() if dialog.exec_() == QDialog.Accepted else ""
+
+
+def choose_save_file(parent, title, start, filters):
+    dialog = FileCardDialog(parent, title, start, filters, save=True)
+    return dialog.selected_path() if dialog.exec_() == QDialog.Accepted else ""

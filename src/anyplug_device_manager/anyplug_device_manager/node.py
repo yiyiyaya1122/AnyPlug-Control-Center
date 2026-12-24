@@ -12,7 +12,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
-from rosidl_runtime_py.utilities import get_message
+from rosidl_runtime_py.utilities import get_message, get_service
 from sensor_msgs.msg import CompressedImage, Image, JointState
 from std_msgs.msg import String
 
@@ -31,7 +31,16 @@ TASK_STATE = "/task_status"
 ARM_JOINT = "/robot/feedback_arm_joint"
 DOBOT_JOINT = "/joint_states_robot"
 DOBOT_STATUS = "/dobot_msgs_v4/msg/RobotStatus"
+DOBOT_FEED = "/dobot_bringup_ros2/msg/FeedInfo"
+DOBOT_DISABLE = "/dobot_bringup_ros2/srv/DisableRobot"
+PULSA = "dobot_pulsa7"
+DISABLE_TIMEOUT = 4.
 TOOL_STATE = "/rgi_gripper_rot_driver/end_tool_dahuan_state_all"
+
+
+def pulsa_disable_required(model, operation, mode):
+    """Stop and workcell shutdown disable an enabled Pulsa7. Restart leaves enable unchanged."""
+    return model == PULSA and operation in ("stop", "stop_disconnected", "shutdown") and mode != 4
 
 
 def rgb_topics(role):
@@ -51,8 +60,8 @@ def valid_image(message):
 
 
 class ManagerNode(Node):
-    def __init__(self):
-        super().__init__("anyplug_device_manager")
+    def __init__(self, **kwargs):
+        super().__init__("anyplug_device_manager", **kwargs)
         base = Path.home() / ".config/anyplug-control"
         root = Path(self.declare_parameter("state_dir", str(base)).value).expanduser()
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -77,6 +86,10 @@ class ManagerNode(Node):
         self.stationary = {}
         self.arm_previous = None
         self.dobot_status_at = None
+        self.dobot_mode = None
+        self.disable_type = None
+        self.disable_client = None
+        self.pulsa_disable_pending = None
         self.sources = {}
         self.external = {}
         self.task_idle = None
@@ -92,6 +105,8 @@ class ManagerNode(Node):
         self.watch_type("flexiv_ros2_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
         self.watch_type("dobot_msgs_v4/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
                         "source install/dobot before starting the control center")
+        self.create_subscription(String, DOBOT_FEED, self.dobot_feed, qos_profile_sensor_data)
+        self.watch_disable_service()
         self.create_subscription(JointState, DOBOT_JOINT, self.dobot_joints, qos_profile_sensor_data)
         self.watch_type("rgi_gripper_interfaces/msg/State", TOOL_STATE, self.tool_feedback)
         self.create_timer(.25, self.poll)
@@ -136,6 +151,82 @@ class ManagerNode(Node):
 
     def dobot_status(self, _message):
         self.dobot_status_at = monotonic()
+
+    def dobot_feed(self, message):
+        try:
+            self.dobot_mode = int(json.loads(message.data)["robot_mode"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return
+
+    def watch_disable_service(self):
+        try:
+            self.disable_type = get_service("dobot_msgs_v4/srv/DisableRobot")
+        except (ImportError, AttributeError, ValueError):
+            self.get_logger().warning(
+                "dobot_msgs_v4/srv/DisableRobot unavailable: source install/dobot before starting the control center")
+            return
+        self.disable_client = self.create_client(self.disable_type, DOBOT_DISABLE)
+
+    def pulsa_should_disable(self, operation):
+        return pulsa_disable_required(self.arm_model(), operation, self.dobot_mode)
+
+    def start_pulsa_disable(self):
+        if self.disable_client is None or self.disable_type is None or not self.disable_client.service_is_ready():
+            self.get_logger().warning("Pulsa7 DisableRobot unavailable; stopping the driver without disabling")
+            return None
+        return self.disable_client.call_async(self.disable_type.Request())
+
+    def queue_pulsa_disable(self, kind, role="arm_main", allowed=True, disconnected=False):
+        if self.pulsa_disable_pending:
+            raise ValueError("Pulsa7 disable is already in progress")
+        if kind != "shutdown" and not disconnected and not allowed:
+            raise ValueError("Stop blocked: confirm task idle and fresh stationary device feedback")
+        if not self.pulsa_should_disable("shutdown" if kind == "shutdown" else
+                                         "stop_disconnected" if disconnected else "stop"):
+            return None
+        future = self.start_pulsa_disable()
+        if future is None:
+            return None
+        self.pulsa_disable_pending = {
+            "kind": kind, "role": role, "disconnected": disconnected,
+            "future": future, "deadline": monotonic() + DISABLE_TIMEOUT,
+        }
+        return "Disabling Pulsa7 before stopping the driver"
+
+    def pulsa_disable_note(self, future, timed_out):
+        if timed_out:
+            return "Pulsa7 disable timed out"
+        try:
+            reply = future.result()
+        except Exception as error:
+            return f"Pulsa7 disable failed: {error}"
+        if getattr(reply, "res", None) == 0:
+            return "Pulsa7 disabled"
+        return f"Pulsa7 disable rejected (code {getattr(reply, 'res', 'unknown')})"
+
+    def finish_pulsa_disable(self):
+        pending = self.pulsa_disable_pending
+        if not pending:
+            return
+        future = pending["future"]
+        timed_out = monotonic() >= pending["deadline"]
+        if not future.done() and not timed_out:
+            return
+        if not future.done():
+            self.disable_client.remove_pending_request(future)
+        note = self.pulsa_disable_note(future, timed_out and not future.done())
+        if note != "Pulsa7 disabled":
+            self.get_logger().warning(f"{note}; stopping the driver anyway")
+        self.pulsa_disable_pending = None
+        try:
+            if pending["kind"] == "shutdown":
+                self.stop_after_pulsa_disable()
+            elif pending["disconnected"]:
+                self.supervisor.stop(pending["role"])
+            else:
+                self.supervisor.stop(pending["role"], allowed=True)
+        except ValueError as error:
+            self.get_logger().error(str(error))
 
     def dobot_joints(self, message):
         if self.arm_model() != "dobot_pulsa7":
@@ -204,6 +295,7 @@ class ManagerNode(Node):
                 self.sources[role] = (topic, self.create_subscription(cls, topic, frame, qos))
 
     def poll(self):
+        self.finish_pulsa_disable()
         if monotonic() >= self.graph_due:
             self.inspect_graph()
             self.graph_due = monotonic() + 1.
@@ -246,7 +338,20 @@ class ManagerNode(Node):
         self.control_worker.detail = "Legacy controls started; awaiting service discovery"
         return self.control_worker.detail
 
+    def stop_after_pulsa_disable(self):
+        for role, state in self.supervisor.runtimes.items():
+            if state.state == "Stopping" and state.next_action == "restart":
+                state.next_action, state.next_profile = "stopped", None
+            elif state.state == "Restarting":
+                state.state, state.detail = "Stopped", "Restart canceled by workcell shutdown"
+            elif state.process and state.state != "Stopping":
+                self.supervisor.stop(role)
+        if self.control_worker.process:
+            self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
+
     def shutdown_workcell(self):
+        if self.pulsa_disable_pending:
+            return "stopping"
         if not self.shutting_down:
             if not self.tasks_idle():
                 raise ValueError("Stop blocked: cancel the task and wait for its idle status")
@@ -256,15 +361,10 @@ class ManagerNode(Node):
                 raise ValueError(f"Stop blocked: confirm stationary device feedback for {', '.join(blocked)}")
             self.shutting_down = True
             self.autostart_at = None
-            for role, state in self.supervisor.runtimes.items():
-                if state.state == "Stopping" and state.next_action == "restart":
-                    state.next_action, state.next_profile = "stopped", None
-                elif state.state == "Restarting":
-                    state.state, state.detail = "Stopped", "Restart canceled by workcell shutdown"
-                elif state.process and state.state != "Stopping":
-                    self.supervisor.stop(role)
-            if self.control_worker.process:
-                self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
+            deferred = self.queue_pulsa_disable("shutdown")
+            if deferred:
+                return "stopping"
+            self.stop_after_pulsa_disable()
         if self.control_worker.process or any(state.process for state in self.supervisor.runtimes.values()):
             return "stopping"
         return "stopped"
@@ -279,6 +379,8 @@ class ManagerNode(Node):
                            "stopping" if self.shutting_down else "ready")
             elif getattr(self, "shutting_down", False) and operation in ("start", "restart", "control"):
                 raise ValueError("Workcell shutdown is in progress")
+            elif getattr(self, "pulsa_disable_pending", None) and operation in ("start", "restart", "stop", "stop_disconnected"):
+                raise ValueError("Pulsa7 disable is already in progress")
             elif operation == "control":
                 if role != "tool_main" and self.arm_model() == "dobot_pulsa7":
                     if self.supervisor.runtimes["arm_main"].state not in ("Ready", "External"):
@@ -307,13 +409,21 @@ class ManagerNode(Node):
                     self.inspect_graph()
                     message = self.supervisor.start(role, self.external.get(role, False))
                 elif operation in ("stop", "restart"):
-                    message = self.supervisor.stop(role, restart=operation == "restart", allowed=self.may_stop(role))
+                    if operation == "stop" and role == "arm_main":
+                        deferred = self.queue_pulsa_disable("stop", role, allowed=self.may_stop(role))
+                        if deferred:
+                            message = deferred
+                        else:
+                            message = self.supervisor.stop(role, allowed=self.may_stop(role))
+                    else:
+                        message = self.supervisor.stop(role, restart=operation == "restart", allowed=self.may_stop(role))
                 elif operation == "stop_disconnected":
                     if not self.supervisor.disconnected_arm(role, self.feedback.get(role)):
                         raise ValueError("The managed arm is no longer in a disconnected fault. Check its current state.")
                     if not self.tasks_idle():
                         raise ValueError("Stop blocked: cancel the task and wait for its idle status.")
-                    message = self.supervisor.stop(role)
+                    deferred = self.queue_pulsa_disable("stop", role, disconnected=True) if role == "arm_main" else None
+                    message = deferred or self.supervisor.stop(role)
                 elif operation == "log":
                     message = self.supervisor.log_tail(role) or "No output in driver log yet"
                 else:

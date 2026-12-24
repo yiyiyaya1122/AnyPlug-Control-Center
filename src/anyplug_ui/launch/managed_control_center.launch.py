@@ -13,15 +13,11 @@ def start(context):
         "machine_yaml": LaunchConfiguration("machine_yaml").perform(context),
         "auto_start": LaunchConfiguration("auto_start").perform(context).lower() == "true",
     }
-    arguments = ["--backend", "managed"]
     controls = LaunchConfiguration("controls").perform(context).lower() == "true"
-    if controls:
-        arguments.append("--enable-legacy-controls")
     nodes = [
         Node(package="anyplug_device_manager", executable="device_manager", name="anyplug_device_manager",
              parameters=[params], output="screen"),
-        Node(package="anyplug_ui", executable="control_center", arguments=arguments,
-             output="screen", ros_arguments=[]),
+        Node(package="anyplug_ui", executable="control_center", output="screen", ros_arguments=[]),
     ]
     tasks = LaunchConfiguration("tasks").perform(context).lower()
     if tasks not in ("auto", "true", "false"):

@@ -2,22 +2,23 @@ import os
 from math import degrees, isfinite
 from pathlib import Path
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout,
-    QLineEdit, QMenu, QMessageBox, QPushButton, QProgressBar, QScrollArea,
+    QCheckBox, QComboBox, QDialog, QFrame,
+    QLabel, QLineEdit, QMenu, QPushButton, QProgressBar, QScrollArea,
     QSizePolicy, QSlider, QSpinBox, QSplitter,
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
-from .backend import CAPTIONS, KINDS, STEPS, save_profile
-from .legacy import PULSA, PULSA_MODES, base_step, joint_targets_deg, pulsa_joint_deltas
+from .backend import CAPTIONS, KINDS, STEPS
+from .legacy import PULSA, base_step, joint_targets_deg, pose_targets_mm_deg, pulsa_joint_deltas
 from .robot_state import RobotStatePanel
 from .scene import RobotScene
 from .theme import icon
 from .widgets import (
-    AXES, CameraPreview, Events, ToolPreview, WrenchPlot, column, fill_table, label, panel, row,
-    set_chip, status_tone, table,
+    AXES, CameraPreview, CardDialog, Events, ToolPreview, WrenchPlot, choose_open_file, column,
+    confirm, fill_table, label, panel, row, set_chip, status_tone, table,
 )
 
 
@@ -63,10 +64,68 @@ def wrap(layout):
     return widget
 
 
+def control_card(title, *items):
+    frame = QFrame(objectName="controlCard")
+    layout = column(label(title, "section"), *items, spacing=6)
+    layout.setContentsMargins(9, 8, 9, 9)
+    frame.setLayout(layout)
+    return frame
+
+
 def action(title, callback, name=""):
     widget = QPushButton(title, objectName=name)
+    widget.setCursor(Qt.PointingHandCursor)
     widget.clicked.connect(callback)
     return widget
+
+
+class SpeedConfirmDialog(CardDialog):
+    def __init__(self, parent, ratio, current=None):
+        super().__init__(parent, "Global speed", "Warning", "warn", 368)
+        self.setObjectName("speedConfirmDialog")
+        target = label(f"{ratio} %", "speedConfirmValue")
+        if current is None or current == ratio:
+            values = row(target, None)
+        else:
+            current_value = label(f"{current} %", "speedConfirmCurrent")
+            arrow = label("→", "speedConfirmArrow")
+            values = row(current_value, arrow, target, None)
+        self.add_layout(values)
+        self.add_widget(label("Jogging and playback will use this ratio.", "muted"))
+        self.add_widget(label("Confirm the workcell is clear.", "muted"))
+        self.set_buttons(("Yes", self.accept), ("No", self.reject))
+
+
+def confirm_global_speed(parent, ratio):
+    current = None
+    reader = getattr(getattr(parent, "backend", None), "pulsa_global_speed", None)
+    if callable(reader):
+        current = reader()
+    dialog = SpeedConfirmDialog(parent, ratio, current)
+    return dialog.exec_() == QDialog.Accepted
+
+
+class HintLineEdit(QLineEdit):
+    hint = QColor("#6a7c8b")
+
+    def __init__(self, placeholder):
+        super().__init__(placeholderText=placeholder)
+        self.apply_hint()
+
+    def apply_hint(self):
+        palette = self.palette()
+        if palette.color(QPalette.PlaceholderText) != self.hint:
+            palette.setColor(QPalette.PlaceholderText, self.hint)
+            self.setPalette(palette)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.apply_hint()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.StyleChange, QEvent.PaletteChange):
+            self.apply_hint()
 
 
 def scene_tools(scene):
@@ -74,6 +133,7 @@ def scene_tools(scene):
     view.addItems(["Perspective", "Top", "Side"])
     view.currentTextChanged.connect(scene.view)
     layers = QToolButton(text="Layers")
+    layers.setCursor(Qt.PointingHandCursor)
     menu = QMenu(layers)
     for name in sorted(scene.layers):
         option = menu.addAction(name)
@@ -107,10 +167,17 @@ class DevicePage(Page):
         super().__init__(backend, title, caption)
         self.kind = kind
         self.selector = QComboBox()
+        self.selector.setMinimumWidth(188)
         self.status = label("Unavailable", "chip")
-        self.identity = label("", "muted", wrap=True)
-        self.layout_.addLayout(row(label("Device", "caption"), self.selector, self.status, None))
-        self.layout_.addWidget(self.identity)
+        self.identity = label("", "muted")
+        self.identity.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.identity.setWordWrap(False)
+        self.caption.setWordWrap(False)
+        self.layout_.removeWidget(self.title)
+        self.layout_.removeWidget(self.caption)
+        titles = column(self.title, self.caption, spacing=2)
+        device = column(row(label("Device", "caption"), self.selector, self.status), self.identity, spacing=3)
+        self.layout_.insertLayout(0, row(titles, None, device))
         if getattr(backend, "managed", False) and kind in ("arm", "tool", "camera"):
             from .managed import ManagedDevicePanel
 
@@ -148,7 +215,7 @@ class DevicePage(Page):
         d = self.device()
         status = self.backend.health.get(d.role, "Unavailable") if d else "Unavailable"
         set_chip(self.status, status, status_tone(status))
-        self.identity.setText(f"{d.vendor}  /  {model_label(d)}  /  Driver: {d.driver}" if d else "No device of this type is configured.")
+        self.identity.setText(f"{d.vendor}  /  {model_label(d)}" if d else "No device of this type is configured.")
 
 
 class Workflow(QWidget):
@@ -166,13 +233,10 @@ class Workflow(QWidget):
 
     def refresh(self):
         b = self.backend
-        current = STEPS[b.step] if 0 <= b.step < len(STEPS) else "Cycle complete" if b.step == len(STEPS) else "Awaiting start"
-        self.summary.setText(f"{current}  ·  {b.state}  ·  {b.elapsed:.1f} s" if b.interactive else "Task state unavailable from ROS inventory")
-        self.progress.setValue(min(1100, int(b.elapsed / b.step_duration * 100)) if b.interactive else 0)
+        self.summary.setText("Task state unavailable from ROS inventory")
+        self.progress.setValue(0)
         if not self.compact and self.isVisible():
-            fill_table(self.flow, [(f"{i+1:02d}   {step}",
-                                    "Done" if b.step > i else b.state if b.step == i else "Pending")
-                                   for i, step in enumerate(STEPS)])
+            fill_table(self.flow, [(f"{i+1:02d}   {step}", "Pending") for i, step in enumerate(STEPS)])
 
 
 class Overview(Page):
@@ -273,11 +337,11 @@ class Overview(Page):
                 camera = next((d for d in b.profile.devices if d.role == role), None)
                 preview.present_live(camera, "RGB", b.camera(role, "RGB"))
             else:
-                preview.present(camera, "RGB", b.scene_time, b.interactive and b.available(role))
+                preview.present(camera, "RGB")
         source = next((h for h in b.force_history.values() if h), ())
         self.wrench.set_samples(source)
-        self.metrics[0].setText(f"{b.elapsed:.2f} s" if b.interactive and b.elapsed else "N/A")
-        self.metrics[1].setText(str(b.cycles) if b.interactive else "N/A")
+        self.metrics[0].setText("N/A")
+        self.metrics[1].setText("N/A")
         self.metrics[2].setText(f"{max(abs(x[1][2]) for x in source):.2f} N" if source else "N/A")
 
 
@@ -294,28 +358,111 @@ class LegacyArmPanel(QWidget):
             button = action(title, lambda: backend.execute(key, payload() if payload else None))
             self.buttons[key] = button
             return button
+        self.flexiv_joint_line = HintLineEdit("J1, J2, J3, J4, J5, J6, J7")
+        self.flexiv_joint_line.setToolTip("Seven absolute joint angles in radians, separated by commas or spaces.")
+        self.flexiv_pose_line = HintLineEdit("X, Y, Z, Qx, Qy, Qz, Qw")
+        self.flexiv_pose_line.setToolTip("TCP pose in metres and a normalized XYZW quaternion.")
+        self.flexiv_delta_line = HintLineEdit("dx, dy, dz, drx, dry, drz")
+        self.flexiv_delta_line.setToolTip("Base-frame relative MoveL in metres and radians.")
+        self.flexiv_tool_delta_line = HintLineEdit("dx, dy, dz, drx, dry, drz")
+        self.flexiv_tool_delta_line.setToolTip("Tool-frame relative MoveL in metres and radians.")
+
+        def send_flexiv(key, edit):
+            text = edit.text().replace(" ", ",")
+            while ",," in text:
+                text = text.replace(",,", ",")
+            backend.execute(key, text.strip(","))
+
+        def use_flexiv_joints(*_args):
+            positions = self.backend.joints.get("arm_main") or ()
+            if len(positions) < 7:
+                sample = self.backend.readbacks.get("joint")
+                positions = sample[1][0] if sample else ()
+            if len(positions) < 7:
+                return
+            self.flexiv_joint_line.setText(", ".join(f"{value:.4f}" for value in positions[:7]))
+            self.flexiv_joint_line.selectAll()
+
+        def use_flexiv_pose(*_args):
+            flange = getattr(self.backend, "flange", {}).get("arm_main")
+            values = flange[2] if flange and len(flange) > 2 else ()
+            if len(values) < 7:
+                return
+            self.flexiv_pose_line.setText(", ".join(f"{value:.4f}" for value in values[:7]))
+            self.flexiv_pose_line.selectAll()
+
+        joint_move = action("Move to joints", lambda: send_flexiv("joint", self.flexiv_joint_line), "primary")
+        pose_move = action("Move to pose", lambda: send_flexiv("pose", self.flexiv_pose_line), "primary")
+        delta_move = action("Send", lambda: send_flexiv("delta", self.flexiv_delta_line), "primary")
+        tool_delta_move = action("Send", lambda: send_flexiv("tool_delta", self.flexiv_tool_delta_line), "primary")
+        self.buttons["joint"] = joint_move
+        self.buttons["pose"] = pose_move
+        self.buttons["delta"] = delta_move
+        self.buttons["tool_delta"] = tool_delta_move
         flexiv = column(
-            label("Controller mode", "caption"),
-            row(self.mode, control("mode", "Apply", self.mode.currentData)),
-            spacing=4,
+            control_card(
+                "Controller",
+                row(self.mode, control("mode", "Apply", self.mode.currentData)),
+            ),
+            control_card(
+                "Joint target · rad",
+                self.flexiv_joint_line,
+                row(action("Use current", use_flexiv_joints), joint_move),
+            ),
+            control_card(
+                "TCP pose · m, XYZW",
+                self.flexiv_pose_line,
+                row(action("Use current pose", use_flexiv_pose), pose_move),
+            ),
+            control_card(
+                "Base relative MoveL · m, rad",
+                self.flexiv_delta_line,
+                row(delta_move),
+            ),
+            control_card(
+                "Tool relative MoveL · m, rad",
+                self.flexiv_tool_delta_line,
+                row(tool_delta_move),
+            ),
+            row(control("reset", "Reset pose"), control("zero", "Zero F/T")),
+            spacing=8,
         )
-        for key, title, hint in (
-            ("joint", "Joint target · rad", "j1,j2,j3,j4,j5,j6,j7"),
-            ("pose", "TCP pose · m, XYZW", "x,y,z,qx,qy,qz,qw"),
-            ("delta", "Base relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
-            ("tool_delta", "Tool relative MoveL · m, rad", "dx,dy,dz,drx,dry,drz"),
-        ):
-            edit = QLineEdit(placeholderText=hint)
-            flexiv.addWidget(label(title, "caption"))
-            flexiv.addLayout(row(edit, control(key, "Send", edit.text)))
-        flexiv.addLayout(row(control("reset", "Reset pose"), control("zero", "Zero F/T")))
-        self.flexiv_box = wrap(flexiv)
-        layout = column()
+        layout = column(spacing=8)
         self.maintenance_reply = label("", "muted", wrap=True)
-        self.pulsa_maintenance = wrap(column(
-            row(control("pulsa_enable", "Enable robot"), control("pulsa_clear", "Clear alarm")),
-            self.maintenance_reply, spacing=4,
-        ))
+        enable = control("pulsa_enable", "Enable robot")
+        enable.setObjectName("primary")
+        enable.setToolTip("Enable the Dobot servos. Available while the robot is disabled.")
+        disable = control("pulsa_disable", "Disable robot")
+        disable.setToolTip("Disable the Dobot servos and lock the joint brakes.")
+        start_drag = control("pulsa_drag", "Start drag")
+        start_drag.setToolTip("Enter Dobot drag mode so the arm can be moved by hand. Requires enabled idle.")
+        stop_drag = control("pulsa_stop_drag", "Stop drag")
+        stop_drag.setToolTip("Leave Dobot drag mode and hold the current pose.")
+        self.global_speed = QSpinBox()
+        self.global_speed.setRange(1, 100)
+        self.global_speed.setValue(20)
+        self.global_speed.setSuffix(" %")
+        self.global_speed.setMaximumWidth(108)
+        self.global_speed.setToolTip("Dobot SpeedFactor. Scales jogging and playback for this TCP/IP session.")
+
+        def set_global_speed(*_args):
+            ratio = self.global_speed.value()
+            if not confirm_global_speed(self, ratio):
+                return
+            backend.execute("pulsa_global_speed", (ratio,))
+
+        set_speed = action("Set global speed", set_global_speed)
+        set_speed.setToolTip("Sends SpeedFactor after a warning confirmation.")
+        self.buttons["pulsa_global_speed"] = set_speed
+        self.pulsa_maintenance = control_card(
+            "Robot",
+            row(enable, disable),
+            row(control("pulsa_clear", "Clear alarm")),
+            row(start_drag, stop_drag),
+            row(label("Global speed", "caption"), None, self.global_speed),
+            row(set_speed),
+            self.maintenance_reply,
+        )
         self.pulsa_maintenance.hide()
         layout.addWidget(self.pulsa_maintenance)
         self.step = QSpinBox()
@@ -347,18 +494,57 @@ class LegacyArmPanel(QWidget):
         layout.addLayout(row(self.nudges[("x", 1)], self.nudges[("x", -1)]))
         layout.addLayout(row(self.nudges[("y", 1)], self.nudges[("y", -1)]))
         layout.addLayout(row(self.nudges[("z", 1)], self.nudges[("z", -1)]))
+        self.pose_note = ""
+        self.pose_line = HintLineEdit("X, Y, Z, Rx, Ry, Rz")
+        self.pose_line.setToolTip("X, Y, Z in millimetres and Rx, Ry, Rz in degrees, user=0 tool=0.")
+        self.pose_speed = QSpinBox()
+        self.pose_speed.setRange(1, 100)
+        self.pose_speed.setValue(10)
+        self.pose_speed.setSuffix(" %")
+        self.pose_speed.setMaximumWidth(108)
+        self.pose_speed.setToolTip("MovL speed ratio for this pose target. Lower is slower.")
+        pose_layout = column(spacing=6)
+        pose_layout.addWidget(self.pose_line)
+        pose_layout.addLayout(row(label("MovL speed", "caption"), None, self.pose_speed))
+
+        def use_current_pose(*_args):
+            flange = getattr(self.backend, "flange", {}).get("arm_main")
+            values = flange[2] if flange and len(flange) > 2 else ()
+            if len(values) < 6:
+                self.pose_note = "No current Pulsa7 flange pose."
+                self.refresh()
+                return
+            x, y, z, rx, ry, rz = values[:6]
+            self.pose_line.setText(f"{x:.3f}, {y:.3f}, {z:.3f}, {rx:.3f}, {ry:.3f}, {rz:.3f}")
+            self.pose_line.selectAll()
+            self.pose_note = ""
+            self.refresh()
+
+        def send_pose(*_args):
+            try:
+                pose = pose_targets_mm_deg(self.pose_line.text())
+            except ValueError as error:
+                self.pose_note = str(error)
+                self.refresh()
+                return
+            self.pose_note = ""
+            self.backend.execute("pulsa_movl", (self.pose_speed.value(), *pose))
+
+        pose_current = action("Use current pose", use_current_pose)
+        pose_move = action("Move to pose", send_pose, "primary")
+        pose_move.setToolTip("Sends one MovL to this user-0 / tool-0 pose at the selected speed.")
+        self.buttons["pulsa_movl"] = pose_move
+        pose_layout.addLayout(row(pose_current, pose_move))
+
         self.joint_note = ""
-        self.joint_line = QLineEdit(placeholderText="J1, J2, J3, J4, J5, J6")
+        self.joint_line = HintLineEdit("J1, J2, J3, J4, J5, J6")
         self.joint_line.setToolTip("Six absolute joint angles in degrees, separated by commas or spaces.")
         self.joint_speed = QSpinBox()
         self.joint_speed.setRange(1, 100)
         self.joint_speed.setValue(20)
         self.joint_speed.setSuffix(" %")
+        self.joint_speed.setMaximumWidth(108)
         self.joint_speed.setToolTip("VelJ ratio sent before the joint move. Lower is slower.")
-        joint_layout = column(label("Joint angles", "caption"), spacing=4)
-        joint_layout.addWidget(label("One line of absolute degrees: J1, J2, J3, J4, J5, J6", "muted", wrap=True))
-        joint_layout.addWidget(self.joint_line)
-        joint_layout.addLayout(row(label("VelJ", "mono"), self.joint_speed))
 
         def use_current(*_args):
             sample = self.backend.readbacks.get("joint")
@@ -385,16 +571,29 @@ class LegacyArmPanel(QWidget):
             self.backend.execute("pulsa_joints", (self.joint_speed.value(), *deltas))
 
         current = action("Use current", use_current)
-        move = action("Move to angles", send_joints)
+        move = action("Move to angles", send_joints, "primary")
         move.setToolTip("Sends VelJ, then one relative joint move from the current angles to these targets.")
         self.buttons["pulsa_joints"] = move
-        joint_layout.addLayout(row(current, move))
+        joint_layout = column(
+            control_card("Cartesian pose", pose_layout),
+            control_card(
+                "Joint angles",
+                self.joint_line,
+                row(label("VelJ speed", "caption"), None, self.joint_speed),
+                row(current, move),
+            ),
+            spacing=8,
+        )
         self.joint_box = wrap(joint_layout)
+        self.flexiv_box = wrap(flexiv)
         self.model_panels = {"flexiv_rizon4": self.flexiv_box, PULSA: self.joint_box}
         for panel in self.model_panels.values():
             panel.setVisible(False)
             layout.addWidget(panel)
-        layout.addWidget(control("stop", "Stop robot"))
+        stop = control("stop", "Stop robot")
+        stop.setObjectName("stop")
+        stop.setMinimumHeight(34)
+        layout.addWidget(stop)
         self.info = label("", "muted", wrap=True)
         layout.addWidget(self.info)
         layout.addStretch()
@@ -414,48 +613,38 @@ class LegacyArmPanel(QWidget):
         for (axis, sign), button in self.nudges.items():
             button.setEnabled(step_ready)
             sign_label = "+" if sign > 0 else "−"
-            title = f"{sign_label}{axis.upper()}" if pulsa else self.nudge_titles[axis, sign]
+            title = f"{sign_label}{axis.upper()}"
             if button.text() != title:
                 button.setText(title)
         for name, panel in self.model_panels.items():
             panel.setVisible(name == model)
-        if pulsa:
-            mode = getattr(self.backend, "pulsa_mode", lambda: None)()
-            status = f"Reported mode: {PULSA_MODES.get(mode, 'Unknown')} ({mode})\n" if mode is not None else ""
-        else:
-            mode = self.backend.readbacks.get("mode")
-            status = f"Reported mode: {mode[1]}\n" if mode else ""
-        note = f"{self.joint_note}\n" if self.joint_note else ""
-        self.info.setText(note + status + self.backend.arm_control_reason())
+        notes = [note for note in (self.pose_note, self.joint_note) if note]
+        reason = self.backend.arm_control_reason()
+        if reason in (
+            "Commands go to Pulsa7. Pose targets use MovL; base steps use RelMovLUser; joint angles use RelJointMovJ.",
+            "Commands go to the legacy ROS services. Review the event log for controller replies.",
+        ):
+            reason = ""
+        text = "\n".join([*notes, reason] if reason else notes)
+        self.info.setText(text)
+        self.info.setVisible(bool(text))
 
 
 class Robot(DevicePage):
     def __init__(self, backend, models):
         super().__init__(backend, "Robot", "Joint feedback, flange pose and motion control", "arm")
+        self.setObjectName("robotPage")
         self.scene = RobotScene(models)
         self.state_panel = RobotStatePanel(backend)
         state = panel("Robot State", self.state_panel)
-        self.mode = QComboBox()
-        self.mode.addItems(["Joint", "Cartesian"])
-        self.mode.currentTextChanged.connect(self.rebuild_jog)
-        self.jog = QWidget()
-        self.jog_layout = column(spacing=4)
-        self.jog.setLayout(self.jog_layout)
-        self.jog_buttons = []
-        self.reason = label("", "muted", wrap=True)
-        self.capabilities = label("", "muted", wrap=True)
         self.legacy_panel = LegacyArmPanel(backend) if getattr(backend, "legacy", False) else None
-        control = panel("Motion control", self.legacy_panel or wrap(column(
-            row(label("Jog space", "caption"), self.mode), self.jog, self.reason, self.capabilities, None)))
-        def on_release():
-            if backend.interactive:
-                backend.end_jog()
-                self.refresh()
-        self.release_jog = on_release
+        control = panel("Robot Control", self.legacy_panel or label("Robot Control unavailable", "muted"))
         state_scroll = scroll(state)
-        state_scroll.setMinimumWidth(345)
+        state_scroll.setMinimumWidth(352)
+        control_scroll = scroll(control)
+        control_scroll.setMinimumWidth(292)
         self.put(split(Qt.Horizontal, state_scroll, panel("Robot model", self.scene, scene_tools(self.scene)),
-                       scroll(control), sizes=[345, 470, 265]))
+                       control_scroll, sizes=[360, 500, 318]))
         self.wire()
 
     def showEvent(self, event):
@@ -468,37 +657,6 @@ class Robot(DevicePage):
         if self.legacy_panel:
             self.backend.robot_state_visible = False
 
-    def device_changed(self, *_):
-        if self.backend.interactive:
-            self.backend.end_jog()
-        self.rebuild_jog()
-
-    def rebuild_jog(self, *_):
-        if self.backend.interactive:
-            self.backend.end_jog()
-        while self.jog_layout.count():
-            item = self.jog_layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-        self.jog_buttons = []
-        d = self.device()
-        if d:
-            cartesian = self.mode.currentText() == "Cartesian"
-            names = ("X", "Y", "Z") if cartesian else d.joint_names
-            for index, name in enumerate(names):
-                widgets = []
-                for direction, text in ((-1, "−"), (1, "+")):
-                    button = QPushButton(text)
-                    button.setToolTip(f"Hold to jog {name} {text} in Mock")
-                    if self.backend.interactive:
-                        button.pressed.connect(lambda axis=index, sign=direction:
-                                               self.backend.begin_jog(d.role, axis, sign, cartesian))
-                        button.released.connect(self.release_jog)
-                    self.jog_buttons.append(button)
-                    widgets.append(button)
-                self.jog_layout.addWidget(wrap(row(label(name, "mono"), None, *widgets)))
-        self.refresh()
-
     def refresh(self):
         super().refresh()
         if not self.isVisible():
@@ -510,15 +668,6 @@ class Robot(DevicePage):
         self.scene.set_state(d, positions if valid else None, b.mode)
         if self.legacy_panel:
             self.legacy_panel.refresh()
-            return
-        feature = "cartesian_jog" if self.mode.currentText() == "Cartesian" else "joint_jog"
-        ready = bool(b.interactive and d and b.available(d.role) and b.supports(d.role, feature)
-                     and b.state == "Ready" and b.owner in ("Free", "Manual"))
-        for button in self.jog_buttons:
-            button.setEnabled(ready)
-        self.reason.setText("Hold to jog · 3 s timeout per press" if ready else "Jog unavailable for this mode, state or capability")
-        self.capabilities.setText("\n".join(f"{CAPTIONS[f]}: {d.capability(f)}" for f in ("joint_jog", "cartesian_jog"))
-                                  if d else "Capabilities unavailable")
 
 
 class Tool(DevicePage):
@@ -578,28 +727,21 @@ class Tool(DevicePage):
             return
         if getattr(b, "legacy", False):
             b.execute("rgi_stop" if axis == "stop_rotation" else "rgi", (axis, value))
-        elif b.interactive:
-            b.command_axis(d.role, axis, value)
 
     def command(self, value):
-        d = self.device()
-        if d and self.backend.interactive:
-            self.backend.command_tool(d.role, value)
+        return
 
     def refresh(self):
         super().refresh()
         b, d = self.backend, self.device()
         features = ("electric", "pneumatic", "vacuum", "linear_axis", "rotation_axis")
         value = b.tool_position.get(d.role) if d else None
-        active = bool(d and b.interactive and b.available(d.role) and b.owner == "Free" and b.state == "Ready"
-                      and any(b.supports(d.role, feature) for feature in features))
         self.info.setText("\n\n".join(f"{CAPTIONS[name]}  ·  {d.capability(name)}" for name in features) if d else "No tool profile")
         if value is None or not b.available(d.role):
             self.value.setText("Readback unavailable")
             self.motion.setValue(0)
         else:
-            suffix = "  ·  Mock command state" if b.interactive else ""
-            self.value.setText(f"{value:.0%}{suffix}")
+            self.value.setText(f"{value:.0%}")
             self.motion.setValue(round(value*100))
         axes = b.tool_axes.get(d.role) if d else None
         dual = bool(d and b.supports(d.role, "linear_axis") and b.supports(d.role, "rotation_axis"))
@@ -608,10 +750,10 @@ class Tool(DevicePage):
         if dual:
             self.axes.setText(f"Linear: {axes[0]:.0f} raw    Rotary: {axes[1]:.1f}°" if axes else "Axis feedback unavailable")
         legacy = getattr(b, "legacy", False)
-        axis_ready = b.ready("rgi") if legacy else active
+        axis_ready = b.ready("rgi") if legacy else False
         for button in (self.move_line, self.move_rotation, *self.linear_presets, *self.rot_presets):
             button.setEnabled(axis_ready)
-        self.stop_rotation.setEnabled(b.ready("rgi_stop") if legacy else dual and b.available(d.role))
+        self.stop_rotation.setEnabled(b.ready("rgi_stop") if legacy else False)
         if legacy:
             for button, key in zip(self.maintenance.findChildren(QPushButton), ("tool_init", "tool_clear")):
                 button.setEnabled(b.ready(key))
@@ -623,16 +765,16 @@ class Tool(DevicePage):
         self.close_.setText("Vacuum on" if vacuum else "Close")
         for button in (self.open, self.close_):
             button.setVisible(not dual)
-            button.setEnabled(active)
+            button.setEnabled(False)
         for widget in (self.target, self.apply_):
             widget.setVisible(bool(d and not dual and b.supports(d.role, "electric")))
-            widget.setEnabled(active)
+            widget.setEnabled(False)
         if legacy:
             detail = (getattr(b, "control_setup_message", "") if getattr(b, "control_role", None) == "tool_main" else "")
             self.reason.setText("See the event log for command results" if axis_ready else
                                 detail or "Tool control requires fresh feedback, a ready service and an idle task")
         else:
-            self.reason.setText("Mock tool commands" if active else "Control unavailable")
+            self.reason.setText("Control unavailable")
 
 
 class Cameras(DevicePage):
@@ -671,7 +813,7 @@ class Cameras(DevicePage):
         stream = self.streams[max(0, index)]
         source = b.camera_sources.get(d.role, {}).get(stream) if d and live else None
         description = (f"\n\nROS topic: {source[0]}" if source else "\n\nWaiting for camera driver") if live else (
-            "\n\nSource: synthetic Mock frame" if b.interactive else "\n\nFrame stream unavailable from ROS inventory"
+            "\n\nFrame stream unavailable from ROS inventory"
         )
         self.detail.setText("\n\n".join(f"{CAPTIONS[c]}  ·  {d.capability(c)}" for c in features) + description
                             if d else "No configured camera")
@@ -679,8 +821,7 @@ class Cameras(DevicePage):
             if live:
                 self.preview.present_live(d, stream, b.camera(d.role if d else None, stream))
             else:
-                self.preview.present(d, stream, b.scene_time, bool(d and b.interactive and b.available(d.role)
-                                                                   and self.tabs.isTabEnabled(max(0, index))))
+                self.preview.present(d, stream)
 
 
 class Force(DevicePage):
@@ -707,8 +848,7 @@ class Force(DevicePage):
     def refresh(self):
         super().refresh()
         d, b = self.device(), self.backend
-        self.source.setText(f"{d.source or 'Unknown source'}\nFrame: mock_tcp\nRaw synthetic values" if d and b.interactive
-                            else "Source and frame unavailable")
+        self.source.setText("Source and frame unavailable")
         history = b.force_history.get(d.role, ()) if d and b.available(d.role) else ()
         if self.isVisible():
             for plot in self.fields:
@@ -721,44 +861,25 @@ class Conveyor(DevicePage):
     def __init__(self, backend, models):
         super().__init__(backend, "Conveyor", "Upper and lower line motion and encoder readback", "conveyor")
         self.scene = RobotScene(models, station=True)
-        self.speed = QDoubleSpinBox()
-        self.speed.setRange(0., .5)
-        self.speed.setSingleStep(.05)
-        self.speed.setDecimals(2)
-        self.speed.setSuffix(" m/s")
-        self.speed.setValue(.25)
-        self.run = action("Run Mock line", lambda: self.command(True), "primary")
-        self.stop = action("Stop line", lambda: self.command(False))
         self.readback = table(("Signal", "Value"))
-        controls = wrap(column(label("Speed target", "caption"), self.speed, row(self.run, self.stop)))
-        controls.setVisible(backend.interactive)
         self.put(split(Qt.Horizontal, panel("Synchronized workcell", self.scene, scene_tools(self.scene)),
-                       panel("Line controls" if backend.interactive else "Line status", wrap(column(controls, self.readback))),
+                       panel("Line status", self.readback),
                        sizes=[700, 330]))
         self.wire()
-
-    def command(self, enabled):
-        if self.backend.interactive:
-            self.backend.command_line(enabled, self.speed.value())
 
     def refresh(self):
         super().refresh()
         if not self.isVisible():
             return
-        b, d = self.backend, self.device()
+        b = self.backend
         arm = next((part for part in b.profile.devices if part.kind == "arm"), None)
         self.scene.set_state(arm, b.joints.get(arm.role) if arm else None, b.mode, b.line_pos)
-        enabled = bool(d and b.interactive and b.state == "Ready" and b.owner == "Free" and b.available(d.role))
-        self.run.setEnabled(enabled)
-        self.stop.setEnabled(enabled and b.line_running)
-        self.speed.setEnabled(enabled)
-        current_speed = b.line_speed if b.line_running else 0
         fill_table(self.readback, [
-            ("Line state", ("Running" if b.line_running else "Stopped") if b.interactive else "N/A"),
-            ("Encoder position", f"{b.line_pos*1000:.1f} mm" if b.interactive else "N/A"),
-            ("Line speed", f"{current_speed:.2f} m/s" if b.interactive else "N/A"),
+            ("Line state", "N/A"),
+            ("Encoder position", "N/A"),
+            ("Line speed", "N/A"),
             ("Synchronization error", "N/A"),
-            ("PLC interlock", "Mock" if b.interactive else "N/A"),
+            ("PLC interlock", "N/A"),
         ])
 
 
@@ -783,8 +904,7 @@ class TaskPanel(QWidget):
         task_id = self.selector.currentData()
         if task_id is None or not self.backend.task_ready():
             return
-        if QMessageBox.question(self, "Confirm task start", f"Start {task_id}? Confirm the workcell is ready.",
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+        if confirm(self, "Confirm task start", f"Start {task_id}? Confirm the workcell is ready."):
             self.backend.start_task(task_id)
 
     def refresh(self):
@@ -821,186 +941,78 @@ class TaskPanel(QWidget):
 class Tasks(Page):
     def __init__(self, backend):
         super().__init__(backend, "Tasks", "Workcell task execution")
-        self.task_panel = TaskPanel(backend) if getattr(backend, "managed", False) else None
+        self.task_panel = TaskPanel(backend) if getattr(backend, "legacy", False) else None
         if self.task_panel is not None:
             self.put(self.task_panel)
             return
-        self.workflow = Workflow(backend)
-        self.status = label("Pending", "metric")
-        self.run = action("Start / resume", lambda: backend.start() if backend.interactive else None, "primary")
-        self.pause = action("Pause", lambda: backend.pause() if backend.interactive else None)
-        self.stop = action("Software stop", lambda: backend.stop() if backend.interactive else None, "stop")
-        self.metrics = table(("Metric", "Value"))
-        self.put(split(Qt.Horizontal, panel("Dynamic insertion", self.workflow),
-                       panel("Cycle control", wrap(column(self.status, row(self.run, self.pause), self.stop, self.metrics))),
-                       sizes=[650, 400]))
-        backend.changed.connect(self.refresh)
-        self.refresh()
+        self.put(label("Task execution unavailable", "muted"))
 
     def refresh(self):
         if self.task_panel is not None:
             self.task_panel.refresh()
-            return
-        b = self.backend
-        self.status.setText(b.state)
-        self.run.setEnabled(b.interactive and b.owner in ("Free", "Task") and b.state in ("Ready", "Paused"))
-        self.pause.setEnabled(b.interactive and b.state == "Running")
-        self.stop.setEnabled(b.interactive)
-        if self.isVisible():
-            fill_table(self.metrics, [
-                ("Control owner", b.owner),
-                ("Backend", "Mock task runner" if b.interactive else "Unavailable"),
-                ("Elapsed", f"{b.elapsed:.2f} s" if b.interactive else "N/A"),
-                ("Completed cycles", b.cycles if b.interactive else "N/A"),
-                ("Tracking error", "N/A"), ("Retry count", "N/A"),
-            ])
 
 
 class Calibration(Page):
     def __init__(self, backend):
-        super().__init__(backend, "Calibration", "Mock collection workflow and calibration availability")
+        super().__init__(backend, "Calibration", "Calibrate a wrist-mounted or fixed ROS camera")
         self.handeye = None
         if getattr(backend, "legacy", False):
             from .handeye import HandEyePanel
 
-            self.caption.setText("Calibrate a wrist-mounted or fixed ROS camera")
             self.handeye = HandEyePanel(backend)
             self.put(self.handeye)
             return
-        self.samples = 0
-        self.method = QComboBox()
-        self.method.addItems(["Hand–eye", "TCP", "Camera intrinsics", "Force zero", "Conveyor frame"])
-        self.method.currentIndexChanged.connect(self.reset)
-        self.summary = label("", "metric")
-        self.preview = CameraPreview()
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 6)
-        self.record = action("Capture Mock sample", self.capture, "primary")
-        reset = action("Reset", self.reset)
-        state = panel("Sample collection", wrap(column(row(label("Method", "caption"), self.method), self.summary,
-                                                       self.progress, row(self.record, reset),
-                                                       label("Calibration solver and result application unavailable.", "muted", wrap=True), None)))
-        self.put(split(Qt.Horizontal, panel("Reference feed", self.preview), state, sizes=[690, 350]))
-        backend.changed.connect(self.refresh)
-        backend.inventory_changed.connect(self.reset)
-        self.refresh()
-
-    def capture(self):
-        b = self.backend
-        if not b.interactive or b.state != "Ready" or b.owner != "Free" or self.samples >= 6:
-            return
-        self.samples += 1
-        b.log("INFO", "workcell", "Calibration", f"Mock sample {self.samples}/6 · {self.method.currentText()}")
-        self.refresh()
-
-    def reset(self, *_):
-        self.samples = 0
-        self.refresh()
+        self.put(label("Calibration unavailable", "muted"))
 
     def refresh(self):
         if self.handeye is not None:
             self.handeye.refresh()
-            return
-        b = self.backend
-        self.record.setEnabled(b.interactive and self.samples < 6 and b.state == "Ready" and b.owner == "Free")
-        self.progress.setValue(self.samples)
-        self.summary.setText(f"{self.samples} / 6 samples" if b.interactive else "Collection unavailable")
-        if self.isVisible():
-            camera = next((d for d in b.profile.devices if d.kind == "camera"), None)
-            self.preview.present(camera, "RGB", b.scene_time,
-                                 bool(camera and b.interactive and b.available(camera.role)))
 
 
 class Diagnostics(Page):
     def __init__(self, backend):
         super().__init__(backend, "Diagnostics", "Device health, status freshness and event trace")
-        self.devices = table(("Device", "Driver", "Health"))
+        self.devices = table(("Device", "Health"))
         self.metrics = table(("Signal", "Value"))
-        self.target = QComboBox()
-        self.trigger_fault = action("Fault", lambda: self.inject("Fault"))
-        self.trigger_offline = action("Disconnect", lambda: self.inject("Offline"))
-        self.trigger_stale = action("Timeout", lambda: self.inject("Stale"))
-        self.restore = action("Restore", lambda: self.inject("Online"))
-        self.conflict = QCheckBox("Simulate control conflict")
-        self.conflict.toggled.connect(self.toggle_conflict)
-        scenarios = panel("Mock fault scenarios", wrap(column(
-            self.target, row(self.trigger_fault, self.trigger_offline, self.trigger_stale, self.restore), self.conflict)))
         health = split(Qt.Horizontal, panel("Device health", self.devices), panel("Backend telemetry", self.metrics),
-                       scenarios, sizes=[360, 310, 380])
-        scenarios.setVisible(backend.interactive)
+                       sizes=[520, 420])
         self.events = Events(backend)
         self.put(split(Qt.Vertical, health, panel("Events", self.events), sizes=[285, 340]))
         backend.changed.connect(self.refresh)
-        backend.inventory_changed.connect(self.inventory)
-        self.inventory()
-
-    def inventory(self):
-        old = self.target.currentText()
-        self.target.clear()
-        self.target.addItems([d.role for d in self.backend.profile.devices])
-        self.target.setCurrentText(old)
+        backend.inventory_changed.connect(self.refresh)
         self.refresh()
-
-    def inject(self, status):
-        if self.backend.interactive:
-            self.backend.inject(self.target.currentText(), status)
-
-    def toggle_conflict(self, enabled):
-        if self.backend.interactive:
-            self.backend.conflict(enabled)
-            self.refresh()
 
     def refresh(self):
         if not self.isVisible():
             return
         b = self.backend
-        fill_table(self.devices, [(d.role, d.driver, b.health.get(d.role, "Unknown")) for d in b.profile.devices])
+        fill_table(self.devices, [(d.role, b.health.get(d.role, "Unknown")) for d in b.profile.devices])
         age = b.age()
         faults = sum(status in ("Offline", "Fault", "Stale") for status in b.health.values())
         fill_table(self.metrics, [
             ("State", b.state), ("Local receipt age", f"{age*1000:.0f} ms" if age is not None else "N/A"),
             ("Active device issues", faults), ("Control loop", "N/A"), ("Network latency", "N/A"),
         ])
-        for button in (self.trigger_fault, self.trigger_offline, self.trigger_stale, self.restore):
-            button.setEnabled(b.interactive and bool(self.target.currentText()))
-        self.conflict.setEnabled(b.interactive and b.state not in ("Running", "Paused"))
-        self.conflict.blockSignals(True)
-        self.conflict.setChecked(b.owner == "External")
-        self.conflict.blockSignals(False)
 
 
 class Settings(Page):
     def __init__(self, backend):
         super().__init__(backend, "Settings", "Inspect workcell bindings and manage device profiles")
         self.workcell = label("Waiting for workcell", "metric")
-        self.devices = table(("Role", "Type", "Vendor", "Model", "Driver", "Capabilities"))
-        self.managed = getattr(backend, "managed", False)
-        self.open = action("Import machine YAML" if self.managed else "Import Mock YAML", self.open_profile)
-        self.save = action("Export current YAML", self.save_profile)
-        if self.managed:
-            self.save.hide()
-            self.machine_path = QLineEdit(default_machine_yaml())
-            self.machine_path.setPlaceholderText("Path to machine YAML")
-            self.machine_path.returnPressed.connect(self.open_profile)
-            self.browse = action("Browse…", self.browse_machine_file)
-            self.import_notice = label("Import saves the configuration without starting drivers.", "muted", wrap=True)
-            self.manager_notice = label("", "muted", wrap=True)
-            backend.manager_reply.connect(self.machine_import_reply)
-        self.selection = QComboBox()
-        self.apply_ = action("Apply Mock profile", self.apply_profile, "primary")
-        if self.managed:
-            self.workcell.hide()
-            path_row = row(self.machine_path, self.browse, self.open)
-            path_row.setStretch(0, 1)
-            profile_controls = column(path_row, self.manager_notice, self.import_notice)
-            top = panel("Machine configuration", wrap(profile_controls))
-        elif backend.interactive:
-            profile_controls = column(self.workcell, row(self.selection, self.apply_, None, self.open, self.save))
-            top = panel("Workcell profile", wrap(profile_controls))
-        else:
-            self.workcell.hide()
-            profile_controls = column()
-            top = panel("Workcell profile", wrap(profile_controls))
+        self.devices = table(("Role", "Type", "Vendor", "Model", "Capabilities"))
+        self.open = action("Import machine YAML", self.open_profile)
+        self.machine_path = QLineEdit(default_machine_yaml())
+        self.machine_path.setPlaceholderText("Path to machine YAML")
+        self.machine_path.returnPressed.connect(self.open_profile)
+        self.browse = action("Browse…", self.browse_machine_file)
+        self.import_notice = label("Import saves the configuration without starting drivers.", "muted", wrap=True)
+        self.manager_notice = label("", "muted", wrap=True)
+        backend.manager_reply.connect(self.machine_import_reply)
+        self.workcell.hide()
+        path_row = row(self.machine_path, self.browse, self.open)
+        path_row.setStretch(0, 1)
+        profile_controls = column(path_row, self.manager_notice, self.import_notice)
+        top = panel("Machine configuration", wrap(profile_controls))
         self.map = table(("Role", "Parent frame", "Binding"))
         tabs = QTabWidget()
         tabs.addTab(self.devices, "Device bindings")
@@ -1017,12 +1029,8 @@ class Settings(Page):
     def inventory(self):
         b = self.backend
         self.workcell.setText(b.profile.id)
-        self.selection.clear()
-        if b.interactive:
-            self.selection.addItems(list(b.profiles))
-            self.selection.setCurrentText(b.profile.id)
         fill_table(self.devices, [
-            (d.role, KINDS.get(d.kind, d.kind), d.vendor, model_label(d), d.driver,
+            (d.role, KINDS.get(d.kind, d.kind), d.vendor, model_label(d),
              ", ".join(CAPTIONS.get(name, name) for name, state in d.capabilities if state == "Supported") or "Unknown")
             for d in b.profile.devices
         ])
@@ -1031,23 +1039,12 @@ class Settings(Page):
 
     def refresh(self):
         b = self.backend
-        editable = b.interactive and b.state not in ("Running", "Paused") and b.owner in ("Free", "—")
-        for widget in (self.selection, self.open, self.apply_):
-            widget.setEnabled(editable)
-        if self.managed:
-            connected = b.manager_connected()
-            self.open.setEnabled(connected and not b.manager_busy)
-            self.manager_notice.setText("Waiting for Device Manager status or service. Check ./help/start.sh and the ROS domain."
-                                        if not connected else "Device Manager connected · request in progress"
-                                        if b.manager_busy else "Device Manager connected")
-        self.save.setEnabled(b.interactive)
-        self.mode.setText("Synthetic fixtures run locally and expose no hardware transport." if b.interactive
-                          else "Driver lifecycle is handled by the background Device Manager." if self.managed
-                          else "ROS WorkcellStatus subscription. Device lifecycle and command services are unavailable.")
-
-    def apply_profile(self):
-        if self.backend.interactive and self.selection.currentText():
-            self.backend.apply(self.selection.currentText())
+        connected = b.manager_connected()
+        self.open.setEnabled(connected and not b.manager_busy)
+        self.manager_notice.setText("Waiting for Device Manager status or service. Check ./help/start.sh and the ROS domain."
+                                    if not connected else "Device Manager connected · request in progress"
+                                    if b.manager_busy else "Device Manager connected")
+        self.mode.setText("Driver lifecycle is handled by the background Device Manager.")
 
     def machine_import_reply(self, role, operation, accepted, message):
         if operation != "import":
@@ -1055,54 +1052,25 @@ class Settings(Page):
         self.import_notice.setText(("Import complete · " if accepted else "Import failed · ") + message)
 
     def browse_machine_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load machine YAML", self.machine_path.text(), "YAML (*.yaml *.yml)",
-            options=QFileDialog.DontUseNativeDialog,
-        )
+        path = choose_open_file(self, "Load machine YAML", self.machine_path.text(), "YAML (*.yaml *.yml)")
         if path:
             self.machine_path.setText(path)
             self.import_notice.setText("File selected. Click Import machine YAML to save its device settings.")
 
     def open_profile(self):
-        if self.managed:
-            backend = self.backend
-            path = self.machine_path.text().strip()
-            if not path:
-                self.import_notice.setText("Import failed · Enter a machine YAML path or use Browse.")
-                return
-            try:
-                with Path(path).expanduser().open("rb") as file:
-                    buffer = file.read(60_001)
-                if len(buffer) > 60_000:
-                    raise ValueError("The machine file exceeds 60 kB")
-                content = buffer.decode("utf-8")
-                accepted = backend.request_manager("", "import", configuration=content)
-                self.import_notice.setText("Importing machine YAML…" if accepted else
-                                           "Import failed · Device Manager unavailable or busy")
-            except (OSError, ValueError) as error:
-                self.import_notice.setText(f"Import failed · {error}")
+        backend = self.backend
+        path = self.machine_path.text().strip()
+        if not path:
+            self.import_notice.setText("Import failed · Enter a machine YAML path or use Browse.")
             return
-        if not self.backend.interactive:
-            return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load workcell YAML", filter="YAML (*.yaml *.yml)", options=QFileDialog.DontUseNativeDialog)
-        if path:
-            try:
-                if not self.backend.import_profile(path):
-                    QMessageBox.warning(self, "Profile not applied", "Release workcell control before importing.")
-            except (OSError, ValueError, TypeError) as error:
-                QMessageBox.warning(self, "Invalid profile", str(error))
-            except Exception as error:
-                QMessageBox.warning(self, "Cannot read YAML", str(error))
-
-    def save_profile(self):
-        if not self.backend.interactive:
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export workcell YAML", f"{self.backend.profile.id}.yaml", "YAML (*.yaml)",
-            options=QFileDialog.DontUseNativeDialog)
-        if path:
-            try:
-                save_profile(Path(path), self.backend.profile)
-            except OSError as error:
-                QMessageBox.warning(self, "Export failed", str(error))
+        try:
+            with Path(path).expanduser().open("rb") as file:
+                buffer = file.read(60_001)
+            if len(buffer) > 60_000:
+                raise ValueError("The machine file exceeds 60 kB")
+            content = buffer.decode("utf-8")
+            accepted = backend.request_manager("", "import", configuration=content)
+            self.import_notice.setText("Importing machine YAML…" if accepted else
+                                       "Import failed · Device Manager unavailable or busy")
+        except (OSError, ValueError) as error:
+            self.import_notice.setText(f"Import failed · {error}")

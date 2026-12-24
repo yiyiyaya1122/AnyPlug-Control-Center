@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import sys
@@ -112,7 +113,8 @@ def test_disconnected_arm_can_stop_after_confirmation_and_start_the_saved_model(
     last_sample = (clock[0], True, "Joint feedback")
     manager.monitor(arm, True, last_sample)
     node = SimpleNamespace(supervisor=manager, feedback={arm: last_sample},
-                           tasks_idle=lambda: False, may_stop=lambda role: False)
+                           tasks_idle=lambda: False, may_stop=lambda role: False,
+                           queue_pulsa_disable=lambda *args, **kwargs: None)
 
     def request(operation):
         return ManagerNode.manage(node, SimpleNamespace(device_id=arm, operation=operation), SimpleNamespace())
@@ -306,3 +308,89 @@ cameras:
     serial_no: filename
 """)[0])
     assert manager.profiles["cam_0"]["configuration"]["serial"] == "123"
+
+
+def test_pulsa_disable_is_required_only_for_stop_and_shutdown():
+    from anyplug_device_manager.node import pulsa_disable_required
+
+    assert pulsa_disable_required("dobot_pulsa7", "stop", 5)
+    assert pulsa_disable_required("dobot_pulsa7", "stop_disconnected", 6)
+    assert pulsa_disable_required("dobot_pulsa7", "shutdown", None)
+    assert not pulsa_disable_required("dobot_pulsa7", "restart", 5)
+    assert not pulsa_disable_required("dobot_pulsa7", "stop", 4)
+    assert not pulsa_disable_required("flexiv_rizon4", "stop", 5)
+
+
+def test_pulsa_stop_disables_before_the_driver_exits(monkeypatch, tmp_path):
+    rclpy = pytest.importorskip("rclpy")
+    srv = pytest.importorskip("dobot_msgs_v4.srv")
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.parameter import Parameter
+    from std_msgs.msg import String
+    from anyplug_device_manager.node import DOBOT_DISABLE, DOBOT_FEED, ManagerNode
+    from anyplug_interfaces.srv import ManageDevice
+
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 28))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    context = Context()
+    rclpy.init(context=context)
+    manager = ManagerNode(context=context, parameter_overrides=[
+        Parameter("state_dir", value=str(tmp_path / "state")),
+        Parameter("auto_start", value=False),
+    ])
+    helper = rclpy.create_node("anyplug_fake_pulsa_disable", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(manager)
+    executor.add_node(helper)
+    calls = []
+    feed = helper.create_publisher(String, DOBOT_FEED, 1)
+
+    def disable(_request, response):
+        calls.append("disable")
+        response.res = 0
+        return response
+
+    helper.create_service(srv.DisableRobot, DOBOT_DISABLE, disable)
+    manager.supervisor.save("arm_main", "dobot_pulsa7", {})
+    manager.supervisor.start("arm_main", False)
+    state = manager.supervisor.runtimes["arm_main"]
+    manager.stationary["arm_main"] = (monotonic(), True)
+    manager.feedback["arm_main"] = (monotonic(), True, "Joint feedback")
+    manager.dobot_mode = 5
+
+    def wait(predicate, seconds=6):
+        end = monotonic() + seconds
+        while monotonic() < end and not predicate():
+            feed.publish(String(data=json.dumps({"robot_mode": manager.dobot_mode or 5})))
+            manager.stationary["arm_main"] = (monotonic(), True)
+            executor.spin_once(timeout_sec=0.05)
+        assert predicate()
+
+    try:
+        wait(lambda: manager.disable_client is not None and manager.disable_client.service_is_ready())
+        reply = ManagerNode.manage(
+            manager, ManageDevice.Request(device_id="arm_main", operation="restart"), ManageDevice.Response())
+        assert reply.accepted and state.state == "Stopping" and calls == []
+        wait_exit(state)
+        manager.supervisor.monitor("arm_main", False, None)
+        manager.supervisor.monitor("arm_main", False, None)
+        wait(lambda: state.process is not None and state.state in ("Starting", "Ready", "Fault"))
+        manager.stationary["arm_main"] = (monotonic(), True)
+        reply = ManagerNode.manage(
+            manager, ManageDevice.Request(device_id="arm_main", operation="stop"), ManageDevice.Response())
+        assert reply.accepted and "Disabling Pulsa7" in reply.message
+        assert state.process is not None and state.state != "Stopping"
+        wait(lambda: calls == ["disable"] and state.state == "Stopping")
+        wait_exit(state)
+        manager.supervisor.monitor("arm_main", False, None)
+        assert state.state == "Stopped" and state.process is None
+    finally:
+        if state.process and state.process.poll() is None:
+            os.killpg(state.process.pid, signal.SIGKILL)
+            state.process.wait()
+        manager.lock.close()
+        manager.destroy_node()
+        helper.destroy_node()
+        executor.shutdown()
+        context.try_shutdown()

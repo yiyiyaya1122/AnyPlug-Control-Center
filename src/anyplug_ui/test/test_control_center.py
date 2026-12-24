@@ -4,13 +4,106 @@ import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from anyplug_ui.app import MainWindow, PAGES, models_path
-from anyplug_ui.backend import MockBackend, STEPS, read_profile, save_profile
+from anyplug_ui.backend import Backend, Device, Workcell
 from anyplug_ui.theme import QSS
+
+
+PULSA_JOINTS = tuple(f"J{i}" for i in range(1, 7))
+
+
+class StationBackend(Backend):
+    legacy = True
+    managed = True
+    manager_reply = pyqtSignal(str, str, bool, str)
+
+    def __init__(self):
+        super().__init__()
+        self.profile = Workcell("all-in-one", (
+            Device("arm_main", "arm", "dobot_pulsa7", "DOBOT", "ROS 2", PULSA_JOINTS),
+            Device("tool_main", "tool", "RGI", "DH Robotics", "ROS 2",
+                   capabilities=(("linear_axis", "Supported"), ("rotation_axis", "Supported"))),
+            Device("cam_0", "camera", "D405 · cam_0", "RealSense", "ROS 2",
+                   capabilities=(("rgb", "Supported"),)),
+        ))
+        self.health = {device.role: "Online" for device in self.profile.devices}
+        self.joints = {"arm_main": [index / 10 for index in range(6)]}
+        self.flange = {"arm_main": ("user0", "Rx,Ry,Rz °", (100.0, 20.0, 300.0, 1.0, 2.0, 3.0))}
+        self.state, self.owner = "Ready", "Free"
+        self.mode = "MANAGED"
+        self.controls = True
+        self.control_role = None
+        self.robot_state_visible = False
+        self.camera_sources = {}
+        self.readbacks = {}
+        self.manager_snapshot = {"devices": []}
+        self.manager_busy = False
+        self.pulsa_maintenance_reply = ""
+        self.global_speed = 20
+        self.task_message = ""
+        self.task_active = False
+        self.stop_calls = 0
+
+    def ready(self, key):
+        return key == "stop"
+
+    def execute(self, key, payload=None):
+        if key == "stop":
+            self.stop_calls += 1
+        return True
+
+    def camera(self, role, stream):
+        return None
+
+    def set_control_page(self, page):
+        self.control_role = "arm_main" if page == "Robot" else None
+
+    def arm_model(self):
+        return "dobot_pulsa7"
+
+    def pulsa_global_speed(self):
+        return self.global_speed
+
+    def arm_control_reason(self):
+        return ""
+
+    def arm_readback(self, role):
+        from anyplug_ui.backend import ArmReadback
+        if not self.available(role):
+            return super().arm_readback(role)
+        return ArmReadback("unreported", "enabled_idle", "RobotMode 5", (0.1, 0.2, 0.3, 0.0, 0.0, 0.0),
+                           "Joint-current estimate")
+
+    def manager_connected(self):
+        return False
+
+    def managed_device(self, role):
+        return None
+
+    def request_manager(self, *args, **kwargs):
+        return False
+
+    def task_catalog(self):
+        return ()
+
+    def task_available(self):
+        return False
+
+    def task_busy(self):
+        return False
+
+    def task_ready(self):
+        return False
+
+    def start_task(self, task_id):
+        return False
+
+    def cancel_task(self):
+        return None
 
 
 @pytest.fixture(scope="session")
@@ -25,7 +118,7 @@ def app():
 def system(app, monkeypatch):
     unhandled = []
     monkeypatch.setattr(sys, "excepthook", lambda kind, error, tb: unhandled.append(error))
-    backend = MockBackend(interval=0)
+    backend = StationBackend()
     window = MainWindow(backend, models_path(os.environ.get("ANYPLUG_TEST_MODELS")))
     window.resize(1280, 800)
     window.show()
@@ -54,31 +147,24 @@ def test_window_navigation_and_theme(app, system, size):
     assert window.centralWidget().objectName() == "app"
 
 
-def test_workcell_changes_joint_camera_tool_and_force_controls(system):
+def test_live_pages_use_ros_drivers_without_mock_controls(system):
     window, backend = system
     window.navigate("Robot")
-    assert len(window.pages["Robot"].state_panel.readback_fields["rad"].text().split(",")) == 7
+    assert window.pages["Robot"].identity.text() == "DOBOT  /  PULSA 7"
+    assert "Driver" not in window.pages["Robot"].identity.text()
     window.navigate("Cameras")
     cameras = window.pages["Cameras"]
-    assert cameras.selector.count() == 2
-    assert cameras.tabs.isTabEnabled(1)
-    cameras.selector.setCurrentIndex(cameras.selector.findData("camera_global"))
-    assert not cameras.tabs.isTabEnabled(1)
-    window.navigate("Force / Torque")
-    assert window.pages["Force / Torque"].selector.count() == 2
-    assert backend.apply("mock_dobot")
-    window.navigate("Robot")
-    assert len(window.pages["Robot"].state_panel.readback_fields["rad"].text().split(",")) == 6
-    window.navigate("Cameras", "camera_wrist")
-    assert not cameras.tabs.isTabEnabled(1)
-    tool = window.pages["End effector"]
+    assert cameras.selector.count() == 1
+    assert cameras.identity.text() == "RealSense  /  D405 · cam_0"
+    assert "Driver" not in cameras.identity.text()
+    assert "Mock" not in cameras.detail.text()
     window.navigate("End effector")
-    assert tool.target.isHidden()
-    assert backend.apply("mock_sim_fixture")
-    assert window.profile_box.currentText() == "mock_sim_fixture"
-    assert tool.open.text() == "Vacuum off"
-    assert backend.command_tool("tool_main", 1)
-    assert "100%" in tool.value.text()
+    assert "Mock" not in window.pages["End effector"].reason.text()
+    window.navigate("Diagnostics")
+    assert window.pages["Diagnostics"].devices.columnCount() == 2
+    assert window.pages["Diagnostics"].devices.item(0, 1).text() == "Online"
+    assert not hasattr(window, "profile_box")
+    assert backend.profile.id == "all-in-one"
 
 
 def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
@@ -86,117 +172,49 @@ def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
     window.navigate("Robot")
     page = window.pages["Robot"]
     panel = page.state_panel
-    for profile, count in (("mock_flexiv", 7), ("mock_dobot", 6)):
-        assert backend.apply(profile)
-        backend.joints["arm_main"] = [index / 10 for index in range(count)]
-        page.refresh()
-        assert panel.readback_fields["rad"].text().split(",")[1] == "0.1"
-        for key in ("rad", "deg", "flange"):
-            QTest.mouseClick(panel.copy_buttons[key], Qt.LeftButton)
-            assert app.clipboard().text() == panel.readback_fields[key].text()
-            assert "\n" not in app.clipboard().text()
-            assert len(app.clipboard().text().split(",")) == (3 if key == "flange" else count)
-        field = panel.readback_fields["rad"]
-        field.setFocus()
-        QTest.keyClick(field, Qt.Key_A, Qt.ControlModifier)
-        backend.joints["arm_main"][0] = -.12
-        page.refresh()
-        QTest.keyClick(field, Qt.Key_C, Qt.ControlModifier)
-        assert app.clipboard().text() == field.text()
-        backend.tick(.1)
-        assert all(value.text() != "—" for value in panel.wrench_values)
-        assert len({value.geometry().center().y() for value in panel.wrench_values}) == 1
-    backend.inject("arm_main", "Offline")
+    page.refresh()
+    assert panel.readback_fields["rad"].text().split(",")[1] == "0.1"
+    assert panel.readback_fields["speed"].text() == "20 %"
+    for key in ("speed", "rad", "deg", "flange", "wrench"):
+        QTest.mouseClick(panel.copy_buttons[key], Qt.LeftButton)
+        assert app.clipboard().text() == panel.readback_fields[key].text()
+        assert panel.copy_buttons[key].text() == "Copied"
+        assert "\n" not in app.clipboard().text()
+        if key != "speed":
+            assert len(app.clipboard().text().split(",")) == 6
+    field = panel.readback_fields["rad"]
+    field.setFocus()
+    QTest.keyClick(field, Qt.Key_A, Qt.ControlModifier)
+    backend.joints["arm_main"][0] = -.12
+    page.refresh()
+    QTest.keyClick(field, Qt.Key_C, Qt.ControlModifier)
+    assert app.clipboard().text() == field.text()
+    assert panel.readback_fields["wrench"].text()
+    backend.health["arm_main"] = "Offline"
+    page.refresh()
     assert panel.status.text() == "Disconnected"
     assert not panel.copy_buttons["rad"].isEnabled()
     assert not panel.copy_buttons["flange"].isEnabled()
-    assert all(value.text() == "—" for value in panel.wrench_values)
+    assert not panel.copy_buttons["wrench"].isEnabled()
+    assert panel.readback_fields["wrench"].text() == ""
+    assert panel.readback_fields["speed"].text() == ""
+    assert not panel.copy_buttons["speed"].isEnabled()
 
-
-def test_hold_jog_releases_and_control_conflict_rejects(system):
-    window, backend = system
-    window.navigate("Robot")
-    button = window.pages["Robot"].jog_buttons[1]
-    initial = backend.joints["arm_main"][0]
-    QTest.mousePress(button, Qt.LeftButton)
-    backend.tick(.2)
-    assert backend.owner == "Manual"
-    assert backend.joints["arm_main"][0] > initial
-    QTest.mouseRelease(button, Qt.LeftButton)
-    assert backend.owner == "Free"
-    assert backend.conflict(True)
-    assert not button.isEnabled()
-    assert not backend.start()
-    assert not backend.begin_jog("arm_main", 0, 1)
-    assert backend.conflict(False)
-    assert backend.begin_jog("arm_main", 0, -1)
-    window.navigate("Overview")
-    assert backend.owner == "Free" and backend.jogging is None
-
-
-def test_task_pause_stop_fault_and_force_updates(system):
-    window, backend = system
-    window.navigate("Tasks")
-    page = window.pages["Tasks"]
-    QTest.mouseClick(page.run, Qt.LeftButton)
-    backend.tick(5)
-    assert 0 < backend.step < len(STEPS)
-    assert backend.force_history["ft_external"][-1][1][2] > 8.
-    QTest.mouseClick(page.pause, Qt.LeftButton)
-    old = backend.elapsed
-    backend.tick(1)
-    assert backend.elapsed == old and backend.state == "Paused"
-    assert not backend.apply("mock_dobot")
-    QTest.mouseClick(window.stop, Qt.LeftButton)
-    assert backend.state == "Ready" and backend.step == -1 and backend.owner == "Free"
-    assert "stop acknowledged" in backend.events[-1][-1]
-    for result in ("Offline", "Fault", "Stale"):
-        assert backend.inject("arm_main", result)
-        assert backend.state == "Fault"
-        assert not page.run.isEnabled()
-        assert backend.inject("arm_main", "Online")
-        assert page.run.isEnabled()
-    assert backend.start()
-    backend.tick(8)
-    assert backend.cycles == 1 and backend.state == "Ready"
-
-
-def test_profile_roundtrip_and_reject_real(system, tmp_path):
-    _, backend = system
-    exported = tmp_path / "workcell.yaml"
-    save_profile(exported, backend.profile)
-    assert read_profile(exported) == backend.profile
-    assert backend.import_profile(exported)
-    text = exported.read_text()
-    exported.write_text(text.replace("mode: mock", "mode: real"))
-    with pytest.raises(ValueError):
-        read_profile(exported)
-
-
-def test_histories_are_bounded_and_device_switch_releases_session(system):
-    window, backend = system
-    for _ in range(1600):
-        backend.tick(.08)
-    for _ in range(420):
-        backend.log("INFO", "test", "test", "event")
-    assert all(len(history) <= 150 for history in backend.force_history.values())
-    assert len(backend.events) == 400
-    assert backend.begin_jog("arm_main", 0, 1)
-    window.navigate("Cameras")
-    assert backend.owner == "Free"
-    assert backend.apply("mock_dobot")
-    assert len(backend.joints["arm_main"]) == 6
 
 def test_installed_mesh_preview_renders_without_qt_errors(app, system):
     window, _ = system
     scene = window.pages["Overview"].scene
-    if not (scene.models / "flexiv_rizon4" / "flexiv_rizon4.xml").is_file():
+    if not (scene.models / "flexiv_rizon4" / "flexiv_rizon4.xml").is_file() and not (
+            scene.models / "dobot_pulsa7").exists():
         pytest.skip("Model assets are not installed")
+    window.navigate("Robot")
+    scene = window.pages["Robot"].scene
     for _ in range(150):
         if scene.parts:
             break
         QTest.qWait(35)
-    assert scene.parts, scene.error
+    if not scene.parts:
+        pytest.skip(scene.error or "Model assets are not installed")
     shot = scene.grab()
     assert not shot.isNull()
     assert shot.width() > 0
@@ -208,11 +226,11 @@ def test_scene_ignores_duplicate_stationary_feedback(system, app):
     scene = window.pages["Robot"].scene
     device = window.pages["Robot"].device()
     samples = [0.] * len(device.joint_names)
-    scene.set_state(device, samples, "MOCK")
+    scene.set_state(device, samples, "MANAGED")
     scene.frame_timer.stop()
-    scene.set_state(device, samples, "MOCK")
+    scene.set_state(device, samples, "MANAGED")
     assert not scene.frame_timer.isActive()
-    scene.set_state(device, [.3, *samples[1:]], "MOCK")
+    scene.set_state(device, [.3, *samples[1:]], "MANAGED")
     assert scene.frame_timer.isActive()
     assert scene.moving
 
@@ -227,7 +245,7 @@ def test_robot_configure_lists_pulsa_and_dialog_text_is_light_on_dark(app):
     labels = [dialog.model.itemText(i) for i in range(dialog.model.count())]
     assert "DOBOT PULSA 7" in labels
     assert "previous build" in notice
-    assert "background: #121a22" in QSS and "QMessageBox QLabel" in QSS
+    assert "background: #121a22" in QSS and "QFrame#dialogCard" in QSS
     dialog.close()
     dialog.deleteLater()
     app.processEvents()

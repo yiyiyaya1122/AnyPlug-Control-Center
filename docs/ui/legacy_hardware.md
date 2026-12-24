@@ -18,7 +18,7 @@ source /home/midea/projects/anyplug/src/help/config/dds.env
 
 ## 相机预览
 
-若旧系统已经发布相机图像，直接运行 `ros2 run anyplug_ui control_center --backend legacy`。如果相机驱动未启动，在第一终端运行：
+若旧系统已经发布相机图像，直接运行 `ros2 run anyplug_ui control_center`。如果相机驱动未启动，在第一终端运行：
 
 ```bash
 ros2 launch anyplug_ui legacy_camera_preview.launch.py
@@ -27,7 +27,7 @@ ros2 launch anyplug_ui legacy_camera_preview.launch.py
 在第二终端运行：
 
 ```bash
-ros2 run anyplug_ui control_center --backend legacy
+ros2 run anyplug_ui control_center
 ```
 
 进入 Cameras，从 Device 选择工位 YAML 里启用的相机，并切换 RGB / Depth。Devices 列表按 `~/.ros/plugconfig/anyplug.machine.yaml` 加载。与其他使用同一相机的采集进程共用时，优先使用已发布的 ROS 话题。真实模式按被选中的相机和图像类型订阅；真实点云预览待接入。
@@ -37,7 +37,7 @@ ros2 run anyplug_ui control_center --backend legacy
 仅在现场授权后，先运行原有 Flexiv、RGI 和 task_handle 后端，结束旧 UI 和自动任务的操控，再启动：
 
 ```bash
-ros2 run anyplug_ui control_center --backend legacy --enable-legacy-controls
+ros2 run anyplug_ui control_center
 ```
 
 Robot 与 End Effector 页根据系统任务、控制柜状态、设备反馈时效和服务发现启用命令。跨旧进程的独占控制权按现场操作规程管理。
