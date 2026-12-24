@@ -6,7 +6,7 @@ ICONS = {
     "logo": '<path d="M3 19 10.4 4.7a1.8 1.8 0 0 1 3.2 0L21 19h-4l-2.3-4.4H9.2L7 19z"/><path d="M10.2 12.5h3.6L12 9z"/>',
     "Overview": '<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-6h6v6"/>',
     "Robot": '<path d="M4 20h15M7 20v-3l3-6m1-3 5-4 4 4-2 3"/><circle cx="10" cy="10" r="2.5"/><path d="m19 10 2 2-1 2"/>',
-    "End effector": '<path d="M9 3h6v6H9zM8 9v5l-4 3v4m12-12v5l4 3v4M8 16h8"/>',
+    "End Effector": '<path d="M9 3h6v6H9zM8 9v5l-4 3v4m12-12v5l4 3v4M8 16h8"/>',
     "Cameras": '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M8 6l1-2h6l1 2"/><circle cx="12" cy="12.5" r="3.1"/>',
     "Force / Torque": '<path d="M3 13h4l3-7 4 12 3-5h4"/>',
     "Conveyor": '<rect x="2.5" y="8" width="19" height="8" rx="4"/><path d="M7 16v4m10-4v4M7.5 12h.1m4.4 0h.1m4.4 0h.1"/>',
@@ -54,7 +54,7 @@ QLineEdit#robotStateReadback {
 QPushButton#robotStateCopy { padding: 2px 6px; min-height: 16px; font-size: 11px; }
 QPushButton#robotStateCopy:enabled { color: #91e8f4; border-color: #2f6270; }
 QLabel#brand { font-size: 20px; font-weight: 700; }
-QLabel { background: transparent; border: none; }
+QLabel { background: transparent; border: none; selection-background-color: #1d6f84; selection-color: #ffffff; }
 QLabel#caption { font-size: 11px; font-weight: 600; color: #7d91a3; }
 QLabel#heading { font-size: 26px; font-weight: 700; }
 QLabel#section { font-size: 14px; font-weight: 700; color: #eef4f8; }
@@ -210,4 +210,15 @@ QWidget#robotState QPushButton#robotStateCopy[copied="true"] {
     color: #7de8b0; background: #16392f; border-color: #3d8c6a;
 }
 QWidget#robotState QLabel#section { font-size: 14px; font-weight: 700; }
+QWidget#toolInfo QLabel#caption { font-size: 12px; }
+QWidget#toolInfo QLabel#muted { font-size: 13px; }
+QLabel#toolInfoModel { font-size: 22px; font-weight: 700; color: #eef4f8; }
+QLabel#toolInfoValue { font-family: "DejaVu Sans Mono"; font-size: 14px; color: #d7e5ef; }
+QLabel#toolInfoPort {
+    font-family: "DejaVu Sans Mono"; font-size: 12px; color: #c5d4e0;
+    background: #0c1319; border: 1px solid #2f4252; border-radius: 5px; padding: 7px 8px;
+}
+QWidget#toolInfo QPushButton#robotStateCopy[copied="true"] {
+    color: #7de8b0; background: #16392f; border-color: #3d8c6a;
+}
 """

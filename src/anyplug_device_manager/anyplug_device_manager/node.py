@@ -30,7 +30,7 @@ TASK = "/task_action_server/_action/status"
 TASK_STATE = "/task_status"
 ARM_JOINT = "/robot/feedback_arm_joint"
 DOBOT_JOINT = "/joint_states_robot"
-DOBOT_STATUS = "/dobot_msgs_v4/msg/RobotStatus"
+DOBOT_STATUS = "/dobot_msgs/msg/RobotStatus"
 DOBOT_FEED = "/dobot_bringup_ros2/msg/FeedInfo"
 DOBOT_DISABLE = "/dobot_bringup_ros2/srv/DisableRobot"
 PULSA = "dobot_pulsa7"
@@ -95,6 +95,7 @@ class ManagerNode(Node):
         self.task_idle = None
         self.server_task_idle = None
         self.control_worker = Runtime()
+        self.tool_control_worker = Runtime()
         self.graph_due = 0.
         self.status = self.create_publisher(String, STATUS, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_service(ManageDevice, SERVICE, self.manage)
@@ -102,13 +103,13 @@ class ManagerNode(Node):
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(TaskStatus, TASK_STATE, self.server_task_feedback,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
-        self.watch_type("flexiv_ros2_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
-        self.watch_type("dobot_msgs_v4/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
+        self.watch_type("anyplug_interfaces/msg/FlexivJointState", ARM_JOINT, self.flexiv_joints)
+        self.watch_type("anyplug_interfaces/msg/RobotStatus", DOBOT_STATUS, self.dobot_status,
                         "source install/dobot before starting the control center")
         self.create_subscription(String, DOBOT_FEED, self.dobot_feed, qos_profile_sensor_data)
         self.watch_disable_service()
         self.create_subscription(JointState, DOBOT_JOINT, self.dobot_joints, qos_profile_sensor_data)
-        self.watch_type("rgi_gripper_interfaces/msg/State", TOOL_STATE, self.tool_feedback)
+        self.watch_type("anyplug_interfaces/msg/RgiState", TOOL_STATE, self.tool_feedback)
         self.create_timer(.25, self.poll)
 
     def apply_machine_yaml(self, path, auto_start):
@@ -160,10 +161,10 @@ class ManagerNode(Node):
 
     def watch_disable_service(self):
         try:
-            self.disable_type = get_service("dobot_msgs_v4/srv/DisableRobot")
+            self.disable_type = get_service("anyplug_interfaces/srv/DisableRobot")
         except (ImportError, AttributeError, ValueError):
             self.get_logger().warning(
-                "dobot_msgs_v4/srv/DisableRobot unavailable: source install/dobot before starting the control center")
+                "anyplug_interfaces/srv/DisableRobot unavailable: source install/dobot before starting the control center")
             return
         self.disable_client = self.create_client(self.disable_type, DOBOT_DISABLE)
 
@@ -314,29 +315,63 @@ class ManagerNode(Node):
             code = self.control_worker.process.returncode
             self.control_worker.process = None
             self.control_worker.detail = f"Legacy control services exited with code {code}"
+        if self.tool_control_worker.process and self.tool_control_worker.process.poll() is not None:
+            code = self.tool_control_worker.process.returncode
+            self.tool_control_worker.process = None
+            self.tool_control_worker.detail = f"End Effector control services exited with code {code}"
         payload = self.supervisor.snapshot()
         for device in payload["devices"]:
             role = device["id"]
             device["stop_requires_confirmation"] = self.supervisor.disconnected_arm(role, self.feedback.get(role))
         payload["control"] = {"running": self.control_worker.process is not None, "message": self.control_worker.detail}
+        payload["tool_control"] = {
+            "running": self.tool_control_worker.process is not None,
+            "message": self.tool_control_worker.detail,
+        }
         self.status.publish(String(data=json.dumps(payload)))
 
     def start_control(self, role):
         existing = dict(self.get_service_names_and_types())
-        endpoints = {"arm_main": ("/arm_to_joint",), "tool_main": ("/tool_dahunn_ctrl",)}
-        if any(name.endswith(endpoints.get(role, ("/arm_to_joint", "/tool_dahunn_ctrl"))) for name in existing):
+        if role == "tool_main":
+            return self.start_tool_control(existing)
+        if not role:
+            messages = []
+            if self.supervisor.runtimes["tool_main"].state == "Ready":
+                messages.append(self.start_tool_control(existing))
+            if self.supervisor.runtimes["arm_main"].state == "Ready":
+                messages.append(self.start_arm_control(existing))
+            if not messages:
+                raise ValueError("Start a managed robot or End Effector and wait for feedback")
+            return " ".join(messages)
+        return self.start_arm_control(existing)
+
+    def start_arm_control(self, existing):
+        if any(name.endswith("/arm_to_joint") for name in existing):
             return "Existing legacy control services detected"
         if self.control_worker.process:
             return "Legacy control services are starting"
-        roles = (role,) if role else ("arm_main", "tool_main")
-        if not any(self.supervisor.runtimes[item].state == "Ready" for item in roles):
-            raise ValueError("Start a managed robot or end effector and wait for feedback")
+        if self.supervisor.runtimes["arm_main"].state != "Ready":
+            raise ValueError("Start a managed robot and wait for feedback")
         if not self.tasks_idle():
             raise ValueError("Wait for the current task to finish before starting control services")
         self.control_worker.process, self.control_worker.log = self.supervisor.spawn(
             "control", ("ros2", "launch", "task_handle", "key_rgi_2.launch.py"))
         self.control_worker.detail = "Legacy controls started; awaiting service discovery"
         return self.control_worker.detail
+
+    def start_tool_control(self, existing):
+        if any(name.endswith("/tool_dahunn_ctrl") for name in existing):
+            return "Existing End Effector control services detected"
+        if self.tool_control_worker.process:
+            return "End Effector control services are starting"
+        if self.supervisor.runtimes["tool_main"].state != "Ready":
+            raise ValueError("Start a managed End Effector and wait for feedback")
+        if not self.tasks_idle():
+            raise ValueError("Wait for the current task to finish before starting control services")
+        self.tool_control_worker.process, self.tool_control_worker.log = self.supervisor.spawn(
+            "tool_control", ("ros2", "launch", "end_tool_control", "end_tool_control.launch.py"))
+        self.tool_control_worker.detail = "End Effector control started; awaiting service discovery"
+        return self.tool_control_worker.detail
 
     def stop_after_pulsa_disable(self):
         for role, state in self.supervisor.runtimes.items():
@@ -348,6 +383,8 @@ class ManagerNode(Node):
                 self.supervisor.stop(role)
         if self.control_worker.process:
             self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
+        if self.tool_control_worker.process:
+            self.supervisor.send(self.tool_control_worker, self.stop_signal(self.tool_control_worker))
 
     def shutdown_workcell(self):
         if self.pulsa_disable_pending:
@@ -365,7 +402,8 @@ class ManagerNode(Node):
             if deferred:
                 return "stopping"
             self.stop_after_pulsa_disable()
-        if self.control_worker.process or any(state.process for state in self.supervisor.runtimes.values()):
+        if (self.control_worker.process or self.tool_control_worker.process
+                or any(state.process for state in self.supervisor.runtimes.values())):
             return "stopping"
         return "stopped"
 
@@ -441,6 +479,8 @@ class ManagerNode(Node):
                 self.get_logger().warning(f"Leaving {role} running: stationary feedback not available")
         if self.control_worker.process:
             self.supervisor.send(self.control_worker, self.stop_signal(self.control_worker))
+        if self.tool_control_worker.process:
+            self.supervisor.send(self.tool_control_worker, self.stop_signal(self.tool_control_worker))
         self.lock.close()
 
 

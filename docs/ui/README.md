@@ -28,7 +28,7 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest -q src/anyplug_ui/test
 
 先用 `./help/start.sh` 启动工位。Control Center 退出后会自动重启。若该 tmux 窗口已被结束，再用 `./help/start.sh ui-only` 打开界面。单独构建标定界面无需 `anyplug_tasks` 的 BehaviorTree.CPP 依赖。
 
-在 Control Center 打开 **Calibration**，从 **Arm** 选择 **DOBOT PULSA 7**、**Flexiv Rizon 4** 或 **Active workcell arm**。PULSA 7 的 `GetPose` 消息类型由 `install/dobot/local_setup.bash` 提供。
+在 Control Center 打开 **Calibration**，从 **Arm** 选择 **DOBOT PULSA 7**、**Flexiv Rizon 4** 或 **Active workcell arm**。PULSA 7 的 `GetPose` 消息类型由 `anyplug_interfaces` 提供。
 
 1. 选择 **Eye in hand** 并把圆点板固定在工位上。将 RGB 和 CameraInfo 设为同一彩色流，当前 D405 使用 `/cam0/color/image_rect_raw` 和 `/cam0/color/camera_info`，图像几何使用 **Raw (K and D)**。其它相机按驱动输出选择原图或矫正图。当前现场标定板使用 4 列 × 5 行的非对称圆点阵。更换板后按实际行列数、类型和间距填写。非对称板的间距是相邻行的纵向点距，同一行的点距是其两倍。
 2. 点 **Start calibration**。界面分别显示相机和机械臂状态。机械臂停稳后点击 **Detect board**、**Capture sample**，变换视角并采集至少 15 组样本。尽量保持板的方向可区分，尤其是对称圆点阵。

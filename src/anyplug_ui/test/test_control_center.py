@@ -3,10 +3,11 @@ import sys
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import numpy as np
 import pytest
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QLabel
 
 from anyplug_ui.app import MainWindow, PAGES, models_path
 from anyplug_ui.backend import Backend, Device, Workcell
@@ -32,6 +33,12 @@ class StationBackend(Backend):
         ))
         self.health = {device.role: "Online" for device in self.profile.devices}
         self.joints = {"arm_main": [index / 10 for index in range(6)]}
+        self.tool_axes = {"tool_main": (950, 90.0)}
+        self.tool_position = {"tool_main": 0.95}
+        self.tool_status = {"tool_main": {
+            "ready": True, "busy": False, "alarm": 0,
+            "force": 100, "speed": 100, "rot_force": 100, "rot_speed": 60, "note": "",
+        }}
         self.flange = {"arm_main": ("user0", "Rx,Ry,Rz °", (100.0, 20.0, 300.0, 1.0, 2.0, 3.0))}
         self.state, self.owner = "Ready", "Free"
         self.mode = "MANAGED"
@@ -40,7 +47,13 @@ class StationBackend(Backend):
         self.robot_state_visible = False
         self.camera_sources = {}
         self.readbacks = {}
-        self.manager_snapshot = {"devices": []}
+        self.manager_snapshot = {"devices": [{
+            "id": "tool_main", "state": "Ready",
+            "saved": {"model": "dahuan_rgi", "configuration": {
+                "port": "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG02Q5A5-if00-port0",
+                "device_id": 1, "baudrate": 115200,
+            }},
+        }]}
         self.manager_busy = False
         self.pulsa_maintenance_reply = ""
         self.global_speed = 20
@@ -82,7 +95,7 @@ class StationBackend(Backend):
         return False
 
     def managed_device(self, role):
-        return None
+        return next((item for item in self.manager_snapshot.get("devices", []) if item["id"] == role), None)
 
     def request_manager(self, *args, **kwargs):
         return False
@@ -152,14 +165,48 @@ def test_live_pages_use_ros_drivers_without_mock_controls(system):
     window.navigate("Robot")
     assert window.pages["Robot"].identity.text() == "DOBOT  /  PULSA 7"
     assert "Driver" not in window.pages["Robot"].identity.text()
+    robot_titles = [item.text() for item in window.pages["Robot"].findChildren(QLabel)
+                    if item.objectName() == "section"]
+    assert "Robot Model" in robot_titles
+    heading = window.pages["Robot"].title
+    assert heading.textInteractionFlags() & Qt.TextSelectableByMouse
+    heading.setSelection(0, len(heading.text()))
+    assert heading.selectedText() == "Robot"
+    field = window.pages["Robot"].state_panel.readback_fields["flange"]
+    field.selectAll()
+    assert field.selectedText() == field.text()
     window.navigate("Cameras")
     cameras = window.pages["Cameras"]
     assert cameras.selector.count() == 1
     assert cameras.identity.text() == "RealSense  /  D405 · cam_0"
     assert "Driver" not in cameras.identity.text()
     assert "Mock" not in cameras.detail.text()
-    window.navigate("End effector")
-    assert "Mock" not in window.pages["End effector"].reason.text()
+    window.navigate("End Effector")
+    tool = window.pages["End Effector"]
+    tool_titles = [item.text() for item in tool.findChildren(QLabel) if item.objectName() == "section"]
+    assert "Tool Information" in tool_titles
+    assert "Tool State" in tool_titles
+    assert "Tool Control" in tool_titles
+    assert "Mock" not in tool.reason.text()
+    assert tool.title.text() == "End Effector"
+    assert tool.feedback["position"].text() == "950"
+    assert tool.feedback["rotation"].text() == "90.0°"
+    assert tool.preview.rotation == 90.0
+    assert tool.preview.value == pytest.approx(0.05)
+    assert tool.preview.kind == "rgi"
+    assert tool.feedback["status"].text() == "Ready"
+    assert tool.feedback["grip"].text() == "100 / 100 %"
+    assert tool.feedback["rotate"].text() == "100 / 60 %"
+    assert tool.info_fields["model"].text() == "RGI"
+    assert tool.info_fields["vendor"].text() == "DH Robotics"
+    assert tool.info_fields["axes"].text() == "Linear + Rotary"
+    assert tool.info_fields["linear"].text() == "0–1000"
+    assert tool.info_fields["rotary"].text() == "−90°–270°"
+    assert tool.info_fields["port"].text().replace("\u200b", "") == "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_BG02Q5A5-if00-port0"
+    assert tool.port_copy.isEnabled()
+    assert tool.info_fields["device_id"].text() == "1"
+    assert tool.info_fields["baudrate"].text() == "115200"
+    assert "Unknown" not in tool.info_fields["axes"].text()
     window.navigate("Diagnostics")
     assert window.pages["Diagnostics"].devices.columnCount() == 2
     assert window.pages["Diagnostics"].devices.item(0, 1).text() == "Online"
@@ -173,8 +220,15 @@ def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
     page = window.pages["Robot"]
     panel = page.state_panel
     page.refresh()
-    assert panel.readback_fields["rad"].text().split(",")[1] == "0.1"
+    assert panel.readback_fields["rad"].text().split(",")[1] == "0.1000"
+    assert panel.readback_fields["deg"].text().split(",")[0] == "0.0000"
+    assert panel.readback_fields["flange"].text().split(",")[0] == "100.0000"
+    assert all(len(part.split(".")[-1]) == 4 for part in panel.readback_fields["rad"].text().split(","))
+    assert all(len(part.split(".")[-1]) == 4 for part in panel.readback_fields["flange"].text().split(","))
     assert panel.readback_fields["speed"].text() == "20 %"
+    assert "x,y,z" in panel.flange_reference.text()
+    assert "rx,ry,rz" in panel.flange_reference.text()
+    assert "X,Y,Z" not in panel.flange_reference.text()
     for key in ("speed", "rad", "deg", "flange", "wrench"):
         QTest.mouseClick(panel.copy_buttons[key], Qt.LeftButton)
         assert app.clipboard().text() == panel.readback_fields[key].text()
@@ -218,6 +272,41 @@ def test_installed_mesh_preview_renders_without_qt_errors(app, system):
     shot = scene.grab()
     assert not shot.isNull()
     assert shot.width() > 0
+    flange = scene._flange_frame()
+    assert flange is not None
+    assert flange.shape == (4, 4)
+    assert not np.allclose(flange[:3, 3], 0)
+    if scene.vtk_scene is not None:
+        project, _ = scene._vtk_projector()
+        pixels, _ = project(np.array([[0., 0., 0.]]))
+        renderer = scene.vtk_scene.renderer
+        renderer.SetWorldPoint(0., 0., 0., 1.)
+        renderer.WorldToDisplay()
+        display = renderer.GetDisplayPoint()
+        assert pixels[0, 0] == pytest.approx(display[0], abs=0.6)
+        assert pixels[0, 1] == pytest.approx(scene.height() - display[1], abs=0.6)
+
+
+def test_flexiv_flange_axes_sit_on_the_flange_face(app):
+    from anyplug_ui.scene import RobotScene, load_model
+
+    models = models_path(os.environ.get("ANYPLUG_TEST_MODELS"))
+    if not (models / "flexiv_rizon4" / "flexiv_rizon4.xml").is_file():
+        pytest.skip("Flexiv model assets are not installed")
+    scene = RobotScene(models)
+    scene.resize(640, 520)
+    scene.model = "flexiv_rizon4"
+    scene.parts = load_model(models, "flexiv_rizon4")
+    scene.positions = {f"joint{i}": 0. for i in range(1, 8)}
+    frames = scene._frames()
+    flange = scene._flange_frame(frames)
+    wrist = frames["link7"]
+    extent = scene._mesh_axis_extent("link7")
+    assert extent > .05
+    assert flange is not None
+    assert np.allclose(flange[:3, :3], wrist[:3, :3])
+    assert np.allclose(flange[:3, 3], wrist[:3, 3] + wrist[:3, 2] * extent)
+    assert not np.allclose(flange[:3, 3], wrist[:3, 3])
 
 
 def test_scene_ignores_duplicate_stationary_feedback(system, app):

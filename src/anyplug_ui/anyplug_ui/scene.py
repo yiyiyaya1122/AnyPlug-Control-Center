@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
-from math import cos, sin, radians
+from math import cos, hypot, sin, radians
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -396,6 +396,23 @@ class RobotScene(QWidget):
                              origin_[1] - vertical*scale*perspective], axis=-1), depth
         return project, forward
 
+    def _vtk_projector(self):
+        renderer = self.vtk_scene.renderer
+        height = self.height()
+
+        def project(vertices):
+            points = np.asarray(vertices, dtype=float).reshape(-1, 3)
+            pixels = np.empty((len(points), 2))
+            depths = np.empty(len(points))
+            for index, (x, y, z) in enumerate(points):
+                renderer.SetWorldPoint(float(x), float(y), float(z), 1.0)
+                renderer.WorldToDisplay()
+                display_x, display_y, display_z = renderer.GetDisplayPoint()
+                pixels[index] = (display_x, height - display_y)
+                depths[index] = display_z
+            return pixels, depths
+        return project, None
+
     def _frames(self):
         # The PULSA CAD base faces opposite the controller's user=0 frame.
         # Rotate the rendered model about Z without altering reported joints or commands.
@@ -413,6 +430,30 @@ class RobotScene(QWidget):
         for name in self.parts:
             place(name)
         return frames
+
+    def _mesh_axis_extent(self, name, axis=2):
+        part = self.parts.get(name)
+        if part is None:
+            return 0.
+        extent = 0.
+        for (vertices, _surface, _interactive), local_frame, _color in part.meshes:
+            points = transform(np.asarray(vertices).reshape(-1, 3), local_frame)
+            if len(points):
+                extent = max(extent, float(points[:, axis].max()))
+        return extent
+
+    def _flange_frame(self, frames=None):
+        frames = self._frames() if frames is None else frames
+        if "flange" in frames:
+            return frames["flange"]
+        if "link7" in frames:
+            # Flexiv link7 origin is the wrist joint; the flange face is at the mesh tip.
+            frame = np.array(frames["link7"], copy=True)
+            frame[:3, 3] += frame[:3, 2] * (self._mesh_axis_extent("link7") or .081)
+            return frame
+        if "link_6" in frames:
+            return frames["link_6"]
+        return None
 
     def _robot(self):
         low_detail = self.fast or self.moving
@@ -501,18 +542,77 @@ class RobotScene(QWidget):
             self.vtk_scene = None
             self.draw_scene(painter)
             return
-        project, _ = self._projector()
+        project, _ = self._vtk_projector()
         self._draw_overlays(painter, project)
+
+    def _draw_arrow(self, painter, start, tip, color, width):
+        delta = tip - start
+        length = hypot(delta.x(), delta.y())
+        if length < 5:
+            return
+        direction = QPointF(delta.x() / length, delta.y() / length)
+        normal = QPointF(-direction.y(), direction.x())
+        head = min(12., max(8., length * .28))
+        wing = head * .46
+        base = tip - direction * head
+        shaft = tip - direction * (head * .62)
+        halo = QPen(QColor(8, 14, 20, 170), width + 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(halo)
+        painter.drawLine(start, shaft)
+        pen = QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(start, shaft)
+        arrow = QPolygonF((tip, base + normal * wing, base - normal * wing))
+        painter.setPen(QPen(QColor(8, 14, 20, 160), 1))
+        painter.setBrush(QColor(color))
+        painter.drawPolygon(arrow)
+
+    def _draw_axis_label(self, painter, tip, start, text, color, size):
+        delta = tip - start
+        length = hypot(delta.x(), delta.y()) or 1.
+        direction = QPointF(delta.x() / length, delta.y() / length)
+        normal = QPointF(-direction.y(), direction.x())
+        anchor = tip + direction * 7 + normal * 5
+        font = QFont("DejaVu Sans", size)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor(7, 12, 18, 210))
+        painter.drawText(anchor + QPointF(1, 1), text)
+        painter.setPen(QColor(color))
+        painter.drawText(anchor, text)
+
+    def _draw_frame_axes(self, painter, project, frame, length, labels=True, width=2.6, font_size=10):
+        origin = frame[:3, 3]
+        axes = np.stack((
+            origin,
+            origin + frame[:3, 0] * length,
+            origin + frame[:3, 1] * length,
+            origin + frame[:3, 2] * length,
+        ))
+        positions, depths = project(axes)
+        start = QPointF(*positions[0])
+        colors = ("#ff5d67", "#2fd48a", "#3aa0ff")
+        names = ("X", "Y", "Z")
+        # VTK display Z grows with distance; the software projector depth grows toward the camera.
+        far_first = self.vtk_scene is not None
+        order = sorted(range(3), key=lambda index: depths[index + 1], reverse=far_first)
+        painter.setBrush(Qt.NoBrush)
+        for index in order:
+            tip = QPointF(*positions[index + 1])
+            self._draw_arrow(painter, start, tip, colors[index], width)
+            if labels:
+                self._draw_axis_label(painter, tip, start, names[index], colors[index], font_size)
+        painter.setPen(QPen(QColor(8, 14, 20, 190), 1.2))
+        painter.setBrush(QColor("#e8eef4"))
+        painter.drawEllipse(start, 3.1, 3.1)
 
     def _draw_overlays(self, painter, project):
         painter.setRenderHint(QPainter.Antialiasing)
         if "Axes" in self.layers:
-            positions, _ = project(np.array([(0,0,0), (.25,0,0), (0,.25,0), (0,0,.25)]))
-            for point, color, axis in zip(positions[1:], ("#ef7076", "#63ce9b", "#58aef4"), ("+X", "+Y", "+Z")):
-                painter.setPen(QPen(QColor(color), 2))
-                tip = QPointF(*point)
-                painter.drawLine(QPointF(*positions[0]), tip)
-                painter.drawText(tip + QPointF(4, -4), axis)
+            self._draw_frame_axes(painter, project, np.eye(4), .22, font_size=11)
+            flange = self._flange_frame()
+            if flange is not None:
+                self._draw_frame_axes(painter, project, flange, .10, width=2.2, font_size=9)
         if self.station and "Target" in self.layers:
             pos, _ = project(np.array([(.88, (self.line_pos % 1.65)-.55, .50)]))
             center = QPointF(*pos[0])

@@ -89,14 +89,14 @@ class CalibrationROS(Node):
         self.create_subscription(Image, color_topic, self._rgb, SENSOR_QOS)
         self.create_subscription(CameraInfo, info_topic, self._camera_info, SENSOR_QOS)
         if arm_model == FLEXIV:
-            from flexiv_ros2_interfaces.msg import FlexivTcpState
+            from anyplug_interfaces.msg import FlexivTcpState
             self.create_subscription(FlexivTcpState, FLEXIV_TOPIC, self._flexiv, SENSOR_QOS)
         else:
             self.create_subscription(String, PULSA_TOPIC, self._pulsa, SENSOR_QOS)
             try:
-                from dobot_msgs_v4.srv import GetPose
+                from anyplug_interfaces.srv import GetPose
             except ImportError:
-                self.robot_input_error = "Source install/dobot/local_setup.bash for Dobot GetPose support."
+                self.robot_input_error = "Rebuild anyplug_interfaces for Dobot GetPose support."
             else:
                 self.pose_type = GetPose
                 self.pose_client = self.create_client(GetPose, PULSA_POSE_SERVICE[0])

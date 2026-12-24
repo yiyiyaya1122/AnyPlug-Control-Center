@@ -1,0 +1,25 @@
+# /move_to_plug_position_up（plug_interface/MoveToPlugPositionUp）
+# goal_index=-1：依次执行全部 goals；goal_index=k：只执行第 k 条（0 起）
+#
+# 机械臂需处于笛卡尔跟踪（cartesian_tracking）；调用前请先 enable_cart_tracking。
+#
+# tool_r / rot_axis：根级或 defaults: { tool_r, rot_axis }
+# 执行时：插座位姿 = 记录位姿按姿态将局部轴（rot_axis）上 tool_r 旋到世界系后从位置减去（位姿右乘局部位移），再做法兰换算
+#
+# goals 每条支持三种写法（任选其一）：
+#   C) 逗号分隔一行：x,y,z,qx,qy,qz,qw（与下面示例同格式）
+#   A) position / orientation 嵌套字典
+#   B) [x, y, z, qx, qy, qz, qw] 七元列表
+
+tool_r: 0.030
+rot_axis: x
+
+# 格式示例：x,y,z,qx,qy,qz,qw
+goals:
+  - 0.0499,0.5270,0.2891,-0.7038,0.7095,-0.0284,0.0215
+  # - -0.0087,0.5282,0.2846,0.7205,-0.6929,0.0239,-0.0142
+  # - -0.0097,0.5313,0.2930,0.7215,-0.6919,0.0274,-0.0067
+  - -0.0032,0.5376,0.3215,0.7155,-0.6983,0.0183,0.0050
+
+  # - -0.0023,0.5320,0.2935,0.7114,-0.7026,0.0039,0.0180
+  # 单条可覆盖（仅对 dict 形式）：tool_r / rot_axis

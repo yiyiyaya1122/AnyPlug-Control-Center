@@ -11,13 +11,13 @@
 #include <utility>
 #include <vector>
 
-#include <flexiv_ros2_interfaces/msg/flexiv_joint_state.hpp>
-#include <flexiv_ros2_interfaces/msg/flexiv_tcp_state.hpp>
-#include <flexiv_ros2_interfaces/srv/enable_cart_tracking.hpp>
-#include <flexiv_ros2_interfaces/srv/enable_free_drive.hpp>
-#include <flexiv_ros2_interfaces/srv/enable_joint_tracking.hpp>
-#include <flexiv_ros2_interfaces/srv/move_l.hpp>
-#include <flexiv_ros2_interfaces/srv/stop_robot.hpp>
+#include <anyplug_interfaces/msg/flexiv_joint_state.hpp>
+#include <anyplug_interfaces/msg/flexiv_tcp_state.hpp>
+#include <anyplug_interfaces/srv/enable_cart_tracking.hpp>
+#include <anyplug_interfaces/srv/enable_free_drive.hpp>
+#include <anyplug_interfaces/srv/enable_joint_tracking.hpp>
+#include <anyplug_interfaces/srv/move_l.hpp>
+#include <anyplug_interfaces/srv/stop_robot.hpp>
 #include <geometry_msgs/msg/pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -64,15 +64,15 @@ public:
     t_ee_to_tooltcp_ = transformer_tool::build_transform_from_xyz_rpy(
       -0.01, -0.11, 0.1, M_PI, 0.0, -M_PI / 2.0);
 
-    arm_pose_client_ = create_client<flexiv_ros2_interfaces::srv::EnableCartTracking>(
+    arm_pose_client_ = create_client<anyplug_interfaces::srv::EnableCartTracking>(
       arm_pose_enable_servername_, rmw_qos_profile_services_default, srv_group_);
-    arm_free_client_ = create_client<flexiv_ros2_interfaces::srv::EnableFreeDrive>(
+    arm_free_client_ = create_client<anyplug_interfaces::srv::EnableFreeDrive>(
       arm_free_enable_servername_, rmw_qos_profile_services_default, srv_group_);
-    arm_move_l_client_ = create_client<flexiv_ros2_interfaces::srv::MoveL>(
+    arm_move_l_client_ = create_client<anyplug_interfaces::srv::MoveL>(
       arm_move_l_servername_, rmw_qos_profile_services_default, srv_group_);
-    arm_stop_client_ = create_client<flexiv_ros2_interfaces::srv::StopRobot>(
+    arm_stop_client_ = create_client<anyplug_interfaces::srv::StopRobot>(
       arm_stop_servername_, rmw_qos_profile_services_default, srv_group_);
-    arm_joint_tracking_client_ = create_client<flexiv_ros2_interfaces::srv::EnableJointTracking>(
+    arm_joint_tracking_client_ = create_client<anyplug_interfaces::srv::EnableJointTracking>(
       arm_joint_tracking_servername_, rmw_qos_profile_services_default, srv_group_);
     arm_zero_torque_client_ = create_client<std_srvs::srv::Trigger>(
       arm_zero_torque_servername_, rmw_qos_profile_services_default, srv_group_);
@@ -82,13 +82,13 @@ public:
 
     rclcpp::SubscriptionOptions sub_options;
     sub_options.callback_group = sub_group;
-    pose_sub_ = create_subscription<flexiv_ros2_interfaces::msg::FlexivTcpState>(
+    pose_sub_ = create_subscription<anyplug_interfaces::msg::FlexivTcpState>(
       input_pose_topic, 5,
-      [this](const flexiv_ros2_interfaces::msg::FlexivTcpState::SharedPtr msg) { pose_callback(*msg); },
+      [this](const anyplug_interfaces::msg::FlexivTcpState::SharedPtr msg) { pose_callback(*msg); },
       sub_options);
-    joint_sub_ = create_subscription<flexiv_ros2_interfaces::msg::FlexivJointState>(
+    joint_sub_ = create_subscription<anyplug_interfaces::msg::FlexivJointState>(
       input_joint_topic, 5,
-      [this](const flexiv_ros2_interfaces::msg::FlexivJointState::SharedPtr msg) { joint_callback(*msg); },
+      [this](const anyplug_interfaces::msg::FlexivJointState::SharedPtr msg) { joint_callback(*msg); },
       sub_options);
     mode_sub_ = create_subscription<std_msgs::msg::String>(
       input_mode_topic, 5,
@@ -120,7 +120,7 @@ public:
       RCLCPP_INFO(get_logger(), "pose_enable: already in cartesian_tracking");
       return true;
     }
-    auto req = std::make_shared<flexiv_ros2_interfaces::srv::EnableCartTracking::Request>();
+    auto req = std::make_shared<anyplug_interfaces::srv::EnableCartTracking::Request>();
     req->stiffness = {3000.0, 3000.0, 3000.0, 300.0, 300.0, 300.0};
     req->max_contact_wrench = {40.0, 40.0, 40.0, 6.0, 6.0, 6.0};
     req->max_linear_vel = 2.0;
@@ -132,7 +132,7 @@ public:
 
   bool pose_max_enable()
   {
-    auto req = std::make_shared<flexiv_ros2_interfaces::srv::EnableCartTracking::Request>();
+    auto req = std::make_shared<anyplug_interfaces::srv::EnableCartTracking::Request>();
     req->stiffness = {5000.0, 5000.0, 5000.0, 500.0, 500.0, 500.0};
     req->max_contact_wrench = {40.0, 40.0, 40.0, 6.0, 6.0, 6.0};
     req->max_linear_vel = 2.0;
@@ -149,7 +149,7 @@ public:
       return true;
     }
     return call_service(
-      arm_free_client_, std::make_shared<flexiv_ros2_interfaces::srv::EnableFreeDrive::Request>(),
+      arm_free_client_, std::make_shared<anyplug_interfaces::srv::EnableFreeDrive::Request>(),
       "free_enable");
   }
 
@@ -162,7 +162,7 @@ public:
       RCLCPP_INFO(get_logger(), "joint_tracking_enable: already in joint_impedance_tracking");
       return true;
     }
-    auto req = std::make_shared<flexiv_ros2_interfaces::srv::EnableJointTracking::Request>();
+    auto req = std::make_shared<anyplug_interfaces::srv::EnableJointTracking::Request>();
     req->max_joint_vel = max_joint_vel;
     req->max_joint_acc = max_joint_acc;
     req->use_default_joint_impedance = use_default_joint_impedance;
@@ -176,7 +176,7 @@ public:
     const std::string & zone_radius = "Z50",
     const std::vector<geometry_msgs::msg::Pose> & waypoints = {})
   {
-    auto req = std::make_shared<flexiv_ros2_interfaces::srv::MoveL::Request>();
+    auto req = std::make_shared<anyplug_interfaces::srv::MoveL::Request>();
     req->target_pose = pose;
     req->linear_vel = linear_vel;
     req->zone_radius = zone_radius;
@@ -187,7 +187,7 @@ public:
   bool stop_robot()
   {
     return call_service(
-      arm_stop_client_, std::make_shared<flexiv_ros2_interfaces::srv::StopRobot::Request>(),
+      arm_stop_client_, std::make_shared<anyplug_interfaces::srv::StopRobot::Request>(),
       "stop_robot");
   }
 
@@ -549,13 +549,13 @@ private:
     return std::make_pair(*fixed_ee_orientation_, *fixed_tool_orientation_);
   }
 
-  void pose_callback(const flexiv_ros2_interfaces::msg::FlexivTcpState & msg)
+  void pose_callback(const anyplug_interfaces::msg::FlexivTcpState & msg)
   {
     std::lock_guard<std::mutex> lock(tcp_lock_);
     arm_tcp_status_ = msg;
   }
 
-  void joint_callback(const flexiv_ros2_interfaces::msg::FlexivJointState & msg)
+  void joint_callback(const anyplug_interfaces::msg::FlexivJointState & msg)
   {
     std::lock_guard<std::mutex> lock(joint_lock_);
     arm_joint_status_ = msg;
@@ -586,22 +586,22 @@ private:
   mutable std::mutex joint_lock_;
   mutable std::mutex mode_lock_;
   mutable std::mutex fixed_ori_lock_;
-  std::optional<flexiv_ros2_interfaces::msg::FlexivTcpState> arm_tcp_status_;
-  std::optional<flexiv_ros2_interfaces::msg::FlexivJointState> arm_joint_status_;
+  std::optional<anyplug_interfaces::msg::FlexivTcpState> arm_tcp_status_;
+  std::optional<anyplug_interfaces::msg::FlexivJointState> arm_joint_status_;
   std::optional<std::string> arm_mode_status_;
   std::optional<geometry_msgs::msg::Quaternion> fixed_ee_orientation_;
   std::optional<geometry_msgs::msg::Quaternion> fixed_tool_orientation_;
 
-  rclcpp::Client<flexiv_ros2_interfaces::srv::EnableCartTracking>::SharedPtr arm_pose_client_;
-  rclcpp::Client<flexiv_ros2_interfaces::srv::EnableFreeDrive>::SharedPtr arm_free_client_;
-  rclcpp::Client<flexiv_ros2_interfaces::srv::MoveL>::SharedPtr arm_move_l_client_;
-  rclcpp::Client<flexiv_ros2_interfaces::srv::StopRobot>::SharedPtr arm_stop_client_;
-  rclcpp::Client<flexiv_ros2_interfaces::srv::EnableJointTracking>::SharedPtr arm_joint_tracking_client_;
+  rclcpp::Client<anyplug_interfaces::srv::EnableCartTracking>::SharedPtr arm_pose_client_;
+  rclcpp::Client<anyplug_interfaces::srv::EnableFreeDrive>::SharedPtr arm_free_client_;
+  rclcpp::Client<anyplug_interfaces::srv::MoveL>::SharedPtr arm_move_l_client_;
+  rclcpp::Client<anyplug_interfaces::srv::StopRobot>::SharedPtr arm_stop_client_;
+  rclcpp::Client<anyplug_interfaces::srv::EnableJointTracking>::SharedPtr arm_joint_tracking_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr arm_zero_torque_client_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr arm_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr arm_joint_publisher_;
-  rclcpp::Subscription<flexiv_ros2_interfaces::msg::FlexivTcpState>::SharedPtr pose_sub_;
-  rclcpp::Subscription<flexiv_ros2_interfaces::msg::FlexivJointState>::SharedPtr joint_sub_;
+  rclcpp::Subscription<anyplug_interfaces::msg::FlexivTcpState>::SharedPtr pose_sub_;
+  rclcpp::Subscription<anyplug_interfaces::msg::FlexivJointState>::SharedPtr joint_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mode_sub_;
 
   /// 内部专属 executor，用于在独立线程驱动服务客户端响应回调，

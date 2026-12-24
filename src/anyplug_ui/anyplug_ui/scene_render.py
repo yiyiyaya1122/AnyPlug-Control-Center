@@ -301,8 +301,8 @@ class VtkScene:
         forward = np.array([cos(azimuth) * cos(elevation), sin(azimuth) * cos(elevation), sin(elevation)])
         right = np.array([-sin(azimuth), cos(azimuth), 0.0])
         up = np.cross(forward, right)
-        center = np.array([0.58 if station else 0.0, 0.0, 0.52])
-        distance = (3.15 if station else 2.05) / max(zoom, 0.2)
+        center = np.array([0.58 if station else 0.10, 0.0, 0.52 if station else 0.70])
+        distance = (3.15 if station else 2.85) / max(zoom, 0.2)
         scale = 0.0018 * distance
         center = center - right * pan.x() * scale + up * pan.y() * scale
         camera = self.renderer.GetActiveCamera()

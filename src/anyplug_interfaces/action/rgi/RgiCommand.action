@@ -1,0 +1,31 @@
+# Goal
+string source
+uint32 seq
+bool do_init_home
+
+int32 pos          # 0..1000, -1 ignore
+int32 force        # 20..100, -1 ignore
+int32 speed        # 1..100,  -1 ignore
+
+int32 rot_deg      # degrees, 999999 ignore
+int32 rot_force    # 20..100, -1 ignore
+int32 rot_speed    # 1..100,  -1 ignore
+
+float32 timeout_s  # <=0 use node default
+---
+# Result
+bool ok
+string message
+string driver_node
+uint32 seq
+int32 final_pos
+int32 final_rot_deg
+---
+# Feedback
+string state
+bool ready
+bool busy
+int32 pos
+int32 rot_deg
+int32 alarm
+string note

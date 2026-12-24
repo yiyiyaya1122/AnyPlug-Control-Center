@@ -18,6 +18,8 @@ def label(text="", name="", wrap=False):
         item.setObjectName(name)
     item.setTextFormat(Qt.PlainText)
     item.setWordWrap(wrap)
+    item.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+    item.setFocusPolicy(Qt.ClickFocus)
     return item
 
 
@@ -258,11 +260,11 @@ class ToolPreview(QWidget):
     """Schematic of the selected tool state."""
     def __init__(self):
         super().__init__()
-        self.kind, self.value = "", None
+        self.kind, self.value, self.rotation = "", None, None
         self.setMinimumHeight(174)
 
-    def update_tool(self, kind, value):
-        self.kind, self.value = kind, value
+    def update_tool(self, kind, value, rotation=None):
+        self.kind, self.value, self.rotation = kind, value, rotation
         if self.isVisible():
             self.update()
 
@@ -286,8 +288,7 @@ class ToolPreview(QWidget):
         painter.translate(center)
         painter.scale(scale, scale)
         painter.setPen(QPen(QColor("#334755"), 1))
-        painter.drawLine(QPointF(-96, 70), QPointF(96, 70))
-        painter.drawLine(QPointF(0, -93), QPointF(0, 83))
+        painter.drawLine(QPointF(-96, 74), QPointF(96, 74))
         painter.setPen(QPen(QColor("#94b6c8"), 1.4))
         painter.setBrush(QColor("#354b5b"))
         painter.drawRoundedRect(QRectF(-31, -71, 62, 18), 4, 4)
@@ -295,12 +296,20 @@ class ToolPreview(QWidget):
         painter.drawRoundedRect(QRectF(-64, -54, 128, 62), 8, 8)
         painter.setBrush(QColor("#406275"))
         painter.drawRoundedRect(QRectF(-52, -2, 104, 13), 4, 4)
+        painter.setFont(QFont("DejaVu Sans Mono", 9))
+        painter.setPen(QColor("#9aabbb"))
+        painter.drawText(QRectF(-108, -92, 216, 16), Qt.AlignCenter, self.kind.upper())
         painter.setPen(QPen(QColor("#7fe4ee"), 1.6))
         if self.kind == "vacuum":
             painter.setBrush(QColor("#2a5264") if self.value else QColor("#425665"))
             painter.drawRoundedRect(QRectF(-12, 10, 24, 25), 3, 3)
             painter.drawRoundedRect(QRectF(-46, 34, 92, 26), 11, 11)
         else:
+            if self.rotation is not None:
+                painter.save()
+                painter.translate(0, 8)
+                painter.rotate(-float(self.rotation))
+                painter.translate(0, -8)
             gap = 30.0 - self.value*19
             for sign in (-1, 1):
                 painter.save()
@@ -312,9 +321,22 @@ class ToolPreview(QWidget):
                 jaw.closeSubpath()
                 painter.drawPath(jaw)
                 painter.restore()
-        painter.setFont(QFont("DejaVu Sans Mono", 9))
-        painter.drawText(QRectF(-108, -26, 216, 18), Qt.AlignCenter, self.kind.upper())
-        painter.drawText(QRectF(-108, 80, 216, 18), Qt.AlignCenter, "TOOL STATE")
+            if self.rotation is not None:
+                painter.setPen(QPen(QColor("#7fe4ee"), 1.8))
+                painter.drawLine(QPointF(0, 8), QPointF(0, 28))
+                painter.setBrush(QColor("#7fe4ee"))
+                marker = QPainterPath(QPointF(0, 34))
+                marker.lineTo(4.5, 26)
+                marker.lineTo(-4.5, 26)
+                marker.closeSubpath()
+                painter.drawPath(marker)
+                painter.restore()
+                painter.setPen(QPen(QColor("#7fe4ee"), 1.5))
+                painter.setBrush(QColor("#1b303c"))
+                painter.drawEllipse(QPointF(0, 8), 11, 11)
+        caption = "TOOL STATE" if self.rotation is None else f"{float(self.rotation):.0f}°"
+        painter.setPen(QColor("#9aabbb"))
+        painter.drawText(QRectF(-108, 80, 216, 18), Qt.AlignCenter, caption)
 
 
 def ros_image(message, stream):

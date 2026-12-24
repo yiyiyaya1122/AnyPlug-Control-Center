@@ -18,7 +18,7 @@
 
 ## 页面操作
 
-1. 在 Robot、End effector 或 Cameras 中选择设备角色。
+1. 在 Robot、End Effector 或 Cameras 中选择设备角色。
 2. 点击 Configure，选择型号并保存序列号或串口等参数。首版提供一个 Flexiv 工位角色、一个大寰 RGI 工位角色和五个相机角色。每个相机角色可以配置成 D405 或 Berxel 100E。
 3. 点击 Start driver。Starting 表示等待反馈，Ready 表示驱动已经提供有效反馈。相机页面可选 RGB 或 Depth，取决于驱动实际发布的话题。
 4. Stop driver 停止由本管理器启动的驱动。Pulsa7 在停止前会先下使能；Restart 只重启驱动，不改变使能状态。Restart 等待旧进程和发布者退出，并应用已保存的配置。保存当前运行设备的改动属于待生效配置。
@@ -32,7 +32,7 @@
 
 ## 机械臂和工具
 
-Robot 和 End Effector 页根据设备反馈、控制器状态、服务可用性和自动任务状态启用命令。打开对应页面时，设备管理器会复用已运行的控制服务，或在设备就绪后启动所需的旧 `task_handle` 服务。可使用 `controls:=false` 启动只读预览。机械臂默认关闭驱动启动时自动使能，需按现场流程使能或明确选择该配置。驱动停止／重启需要任务空闲和设备静止的有效反馈。顶栏 Stop robot 和设备管理栏的 Stop driver 是独立操作。跨旧进程的独占控制权仍按现场操作规程管理。
+Robot 和 End Effector 页根据设备反馈、控制器状态、服务可用性和自动任务状态启用命令。打开 End Effector 页时，设备管理器会复用已运行的末端工具控制服务，或在设备就绪后启动本仓库 `end_tool_control`。打开 Flexiv Robot 页时仍会启动旧 `task_handle` 机械臂服务。可使用 `controls:=false` 启动只读预览。机械臂默认关闭驱动启动时自动使能，需按现场流程使能或明确选择该配置。驱动停止／重启需要任务空闲和设备静止的有效反馈。顶栏 Stop robot 和设备管理栏的 Stop driver 是独立操作。跨旧进程的独占控制权仍按现场操作规程管理。
 
 ## 实测记录
 

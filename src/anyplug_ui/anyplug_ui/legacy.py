@@ -35,23 +35,25 @@ SERVICE_NAMES = {
     "mode": ("ArmSwitchModel", "arm_switch_model", ARM_SERVICE_ROOTS),
     "reset": ("Trigger", "arm_joint_reset", ("/task_handle_node", "/plug_motion_service")),
     "zero": ("Trigger", "zero_force_torque_sensors", ("/arm",)),
+    "flexiv_enable": ("Trigger", "enable", ("/arm",)),
+    "flexiv_disable": ("Trigger", "disable", ("/arm",)),
     "stop": ("StopRobot", "stop_robot", ("", "/arm")),
-    "rgi": ("ToolDahunnCtrl", "tool_dahunn_ctrl", ("/task_handle_node", "/tool_control_service")),
+    "rgi": ("ToolDahunnCtrl", "tool_dahunn_ctrl", ("/tool_control_service", "/task_handle_node")),
     "tool_init": ("Trigger", "manual_init", ("/rgi_gripper_rot_driver",)),
     "tool_clear": ("Trigger", "clear_alarm", ("/rgi_gripper_rot_driver",)),
 }
 DOBOT_SERVICES = {
-    "delta": ("/dobot_bringup_ros2/srv/RelMovLUser", "dobot_msgs_v4/srv/RelMovLUser"),
-    "stop": ("/dobot_bringup_ros2/srv/Stop", "dobot_msgs_v4/srv/Stop"),
-    "pulsa_joints": ("/dobot_bringup_ros2/srv/RelJointMovJ", "dobot_msgs_v4/srv/RelJointMovJ"),
-    "pulsa_movl": ("/dobot_bringup_ros2/srv/MovL", "dobot_msgs_v4/srv/MovL"),
-    "pulsa_speed": ("/dobot_bringup_ros2/srv/VelJ", "dobot_msgs_v4/srv/VelJ"),
-    "pulsa_enable": ("/dobot_bringup_ros2/srv/EnableRobot", "dobot_msgs_v4/srv/EnableRobot"),
-    "pulsa_disable": ("/dobot_bringup_ros2/srv/DisableRobot", "dobot_msgs_v4/srv/DisableRobot"),
-    "pulsa_clear": ("/dobot_bringup_ros2/srv/ClearError", "dobot_msgs_v4/srv/ClearError"),
-    "pulsa_drag": ("/dobot_bringup_ros2/srv/StartDrag", "dobot_msgs_v4/srv/StartDrag"),
-    "pulsa_stop_drag": ("/dobot_bringup_ros2/srv/StopDrag", "dobot_msgs_v4/srv/StopDrag"),
-    "pulsa_global_speed": ("/dobot_bringup_ros2/srv/SpeedFactor", "dobot_msgs_v4/srv/SpeedFactor"),
+    "delta": ("/dobot_bringup_ros2/srv/RelMovLUser", "anyplug_interfaces/srv/RelMovLUser"),
+    "stop": ("/dobot_bringup_ros2/srv/Stop", "anyplug_interfaces/srv/Stop"),
+    "pulsa_joints": ("/dobot_bringup_ros2/srv/RelJointMovJ", "anyplug_interfaces/srv/RelJointMovJ"),
+    "pulsa_movl": ("/dobot_bringup_ros2/srv/MovL", "anyplug_interfaces/srv/MovL"),
+    "pulsa_speed": ("/dobot_bringup_ros2/srv/VelJ", "anyplug_interfaces/srv/VelJ"),
+    "pulsa_enable": ("/dobot_bringup_ros2/srv/EnableRobot", "anyplug_interfaces/srv/EnableRobot"),
+    "pulsa_disable": ("/dobot_bringup_ros2/srv/DisableRobot", "anyplug_interfaces/srv/DisableRobot"),
+    "pulsa_clear": ("/dobot_bringup_ros2/srv/ClearError", "anyplug_interfaces/srv/ClearError"),
+    "pulsa_drag": ("/dobot_bringup_ros2/srv/StartDrag", "anyplug_interfaces/srv/StartDrag"),
+    "pulsa_stop_drag": ("/dobot_bringup_ros2/srv/StopDrag", "anyplug_interfaces/srv/StopDrag"),
+    "pulsa_global_speed": ("/dobot_bringup_ros2/srv/SpeedFactor", "anyplug_interfaces/srv/SpeedFactor"),
 }
 PULSA_MAINTENANCE = {
     "pulsa_enable": ("Enable robot", (4,)), "pulsa_disable": ("Disable robot", (5, 6, 10)),
@@ -59,6 +61,7 @@ PULSA_MAINTENANCE = {
     "pulsa_drag": ("Start drag", (5,)), "pulsa_stop_drag": ("Stop drag", (6,)),
 }
 PULSA_DASHBOARD = {*PULSA_MAINTENANCE, "pulsa_global_speed"}
+FLEXIV_MAINTENANCE = {"flexiv_enable": "Enable robot", "flexiv_disable": "Disable robot"}
 PULSA_MODES = {1: "Initializing", 2: "Brake open", 3: "Powered off", 4: "Disabled",
                5: "Enabled · idle", 6: "Free drive", 7: "Running", 8: "Jogging",
                9: "Alarm", 10: "Paused", 11: "Collision"}
@@ -68,7 +71,7 @@ PULSA_STATUS = {1: "initializing", 2: "brakes_open", 3: "powered_off", 4: "disab
 FLEXIV_MODES = {"cartesian_tracking": "cartesian_tracking", "joint_impedance_tracking": "joint_tracking",
                 "free_drive": "free_drive", "plan_execution": "plan_execution",
                 "primitive_execution": "primitive_execution", "force_hybrid": "force_control"}
-PULSA_POSE_SERVICE = ("/dobot_bringup_ros2/srv/GetPose", "dobot_msgs_v4/srv/GetPose")
+PULSA_POSE_SERVICE = ("/dobot_bringup_ros2/srv/GetPose", "anyplug_interfaces/srv/GetPose")
 PULSA_LIMITS_DEG = ((-180., 180.), (-165., 165.), (-160., 160.), (-200., 200.), (-360., 360.), (-360., 360.))
 
 
@@ -94,10 +97,10 @@ def discover_services(services, arm_model):
                 available[key] = (path, type_)
         names = {key: value for key, value in SERVICE_NAMES.items() if key in ("rgi", "tool_init", "tool_clear")}
     for key, (name, suffix, roots) in names.items():
-        package = "std_srvs" if name == "Trigger" else "flexiv_ros2_interfaces" if key == "stop" else "plug_interface"
+        package = "std_srvs" if name == "Trigger" else "anyplug_interfaces" if key == "stop" else "plug_interface"
         type_ = f"{package}/srv/{name}"
         endpoints = [f"{root}/{suffix}" for root in roots if type_ in services.get(f"{root}/{suffix}", ())]
-        if len(endpoints) == 1:
+        if endpoints:
             available[key] = (endpoints[0], type_)
     return available
 
@@ -106,7 +109,7 @@ def joint_targets_deg(text):
     """Parse one copyable line of six absolute joint angles in degrees."""
     parts = text.replace("°", " ").replace(",", " ").split()
     if len(parts) != 6:
-        raise ValueError("Enter six joint angles in degrees: J1, J2, J3, J4, J5, J6")
+        raise ValueError("Enter six joint angles in degrees: j1, j2, j3, j4, j5, j6")
     try:
         return tuple(float(part) for part in parts)
     except ValueError:
@@ -117,15 +120,15 @@ def pose_targets_mm_deg(text):
     """Parse one copyable line of X,Y,Z millimetres and Rx,Ry,Rz degrees."""
     parts = text.replace("°", " ").replace(",", " ").split()
     if len(parts) != 6:
-        raise ValueError("Enter six values: X, Y, Z mm and Rx, Ry, Rz degrees")
+        raise ValueError("Enter six values: x, y, z mm and rx, ry, rz degrees")
     try:
         values = tuple(float(part) for part in parts)
     except ValueError:
-        raise ValueError("Pose values must be numbers: XYZ in mm, RxRyRz in degrees") from None
+        raise ValueError("Pose values must be numbers: xyz in mm, rxryrz in degrees") from None
     if not all(isfinite(value) for value in values):
-        raise ValueError("Pose values must be finite: XYZ in mm, RxRyRz in degrees")
+        raise ValueError("Pose values must be finite: xyz in mm, rxryrz in degrees")
     if any(abs(value) > 360 for value in values[3:]):
-        raise ValueError("Rx, Ry, Rz must be within ±360°")
+        raise ValueError("rx, ry, rz must be within ±360°")
     return values
 
 
@@ -191,7 +194,12 @@ def parse_pulsa_pose_mm(reply):
     return pulsa_pose_mm(tuple(float(value) for value in result[1:-1].split(",")))
 
 
-def fresh(readbacks, name, now, lifetime=1.5):
+FEEDBACK_LIFETIME = 1.5
+# Flexiv cabinet IO publishes at 1 Hz, so the usual 1.5 s window is too tight.
+CABINET_LIFETIME = 3.5
+
+
+def fresh(readbacks, name, now, lifetime=FEEDBACK_LIFETIME):
     item = readbacks.get(name)
     return item[1] if item and now - item[0] < lifetime else None
 
@@ -267,10 +275,11 @@ def base_step(axis, sign, millimeters):
 
 
 def command_payload(key, entry):
-    if key in ("stop", "zero", "reset", "tool_init", "tool_clear") or key in PULSA_MAINTENANCE:
+    if (key in ("stop", "zero", "reset", "tool_init", "tool_clear")
+            or key in PULSA_MAINTENANCE or key in FLEXIV_MAINTENANCE):
         return ()
     if key == "mode":
-        if entry not in ("pose", "pose_max", "joint", "free"):
+        if entry not in ("pose", "joint", "free"):
             raise ValueError("Unknown tracking mode")
         return (entry,)
     if key == "rgi":
@@ -294,7 +303,7 @@ def command_payload(key, entry):
         if not 1 <= speed <= 100 or len(pose) != 6 or any(not isfinite(value) for value in pose):
             raise ValueError("MovL must use speed 1–100 and six finite pose values")
         if any(abs(value) > 360 for value in pose[3:]):
-            raise ValueError("Rx, Ry, Rz must be within ±360°")
+            raise ValueError("rx, ry, rz must be within ±360°")
         return (speed, *pose)
     expected = {"joint": 7, "pose": 7, "delta": 6, "tool_delta": 6}[key]
     values = tuple(float(part.strip()) for part in entry.split(","))
@@ -322,13 +331,16 @@ def allowed(key, controls, task_status, readbacks):
         return False
     now = monotonic()
     def read(name):
-        return fresh(readbacks, name, now)
+        lifetime = CABINET_LIFETIME if name == "cabinet" else FEEDBACK_LIFETIME
+        return fresh(readbacks, name, now, lifetime)
 
     cabinet = read("cabinet")
     if cabinet is None or cabinet[0]:
         return False
     if key in PULSA_MAINTENANCE:
         return read("dobot_dashboard") is True and read("dobot_mode") in PULSA_MAINTENANCE[key][1]
+    if key in FLEXIV_MAINTENANCE:
+        return (not cabinet[1]) if key == "flexiv_enable" else bool(cabinet[1])
     if key == "pulsa_global_speed":
         return read("dobot_dashboard") is True
     if key in ("rgi", "tool_init", "tool_clear"):
@@ -376,16 +388,18 @@ class LegacyBackend(Backend):
         self.selected_stream = None
         self.latest_frame = None
         self.frame_mailbox = deque(maxlen=1)
-        self.command_mailbox = deque(maxlen=1)
+        self.command_mailbox = deque(maxlen=8)
         self.stop_requested = Event()
         self.rgi_stop_requested = Event()
         self.results = deque(maxlen=16)
         self.pulsa_motion_error = ''
         self.pulsa_maintenance_reply = ""
+        self.flexiv_maintenance_reply = ""
         self.robot_state_visible = False
         self.stop_worker = Event()
         self.incoming = {}
         self.tool_axes = {}
+        self.tool_status = {}
         self.joint_rates = {}
         self.versions = {}
         self.site_profiles = site_machine_profiles()
@@ -494,12 +508,14 @@ class LegacyBackend(Backend):
             key, success, message = self.results.popleft()
             if key == "stop":
                 self.stop_pending = False
-            elif key != "rgi_stop":
-                self.pending = False
+            elif key not in ("rgi_stop", "rgi", "tool_init", "tool_clear"):
+                self.pending = bool(self.command_mailbox)
             if key in ("delta", "pulsa_joints", "pulsa_movl") and not success and self.arm_model() == PULSA:
                 self.pulsa_motion_error = message
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · {message}"
+            if key in FLEXIV_MAINTENANCE:
+                self.flexiv_maintenance_reply = f"{FLEXIV_MAINTENANCE[key]} · {message}"
             if key == "pulsa_global_speed":
                 self.pulsa_maintenance_reply = f"Set global speed · {message}"
             self.log("INFO" if success else "WARNING", "workcell", key, message)
@@ -518,8 +534,18 @@ class LegacyBackend(Backend):
                     self.joints[ARM], velocities, efforts = sample[1]
                     self.joint_rates[ARM] = (velocities, efforts)
                 else:
-                    line, angle, ready, alarm = sample[1]
+                    line, angle, ready, alarm = sample[1][:4]
+                    busy = bool(sample[1][4]) if len(sample[1]) > 4 else False
+                    force, speed, rot_force, rot_speed = (sample[1][5:9] if len(sample[1]) >= 9
+                                                          else (None, None, None, None))
+                    note = sample[1][9] if len(sample[1]) > 9 else ""
                     self.tool_axes[TOOL] = (line, angle)
+                    self.tool_position[TOOL] = max(0., min(1., float(line) / 1000.))
+                    self.tool_status[TOOL] = {
+                        "ready": bool(ready), "busy": busy, "alarm": int(alarm or 0),
+                        "force": force, "speed": speed, "rot_force": rot_force, "rot_speed": rot_speed,
+                        "note": note or "",
+                    }
                     self.health[role] = "Fault" if alarm else "Online" if ready else "Initializing"
             else:
                 if name == "joint":
@@ -527,6 +553,8 @@ class LegacyBackend(Backend):
                     self.joint_rates.pop(ARM, None)
                 else:
                     self.tool_axes.pop(TOOL, None)
+                    self.tool_position.pop(TOOL, None)
+                    self.tool_status.pop(TOOL, None)
                 self.health[role] = "Stale" if sample else "Offline"
         tcp = self.readbacks.get("tcp")
         self.tcp = {ARM: tcp[1][:3]} if tcp and now - tcp[0] < 1.5 else {}
@@ -617,14 +645,14 @@ class LegacyBackend(Backend):
             if getattr(self, "pulsa_motion_error", ""):
                 return self.pulsa_motion_error
         cabinet = self.readbacks.get("cabinet")
-        if not cabinet or monotonic() - cabinet[0] >= 1.5:
+        if not cabinet or monotonic() - cabinet[0] >= CABINET_LIFETIME:
             return "No recent Pulsa7 status" if pulsa else "No recent Flexiv cabinet safety feedback"
         if cabinet[1][0]:
             return "Hardware E-stop active. Check the physical safety circuit."
         if not cabinet[1][1]:
             return (("Pulsa7 is disabled. Use Enable robot." if mode == 4 else
                      "Pulsa7 requires enabled, idle feedback before jogging.") if pulsa else
-                    "Flexiv is disabled. Follow the site enable procedure and check the driver's auto-enable setting.")
+                    "Flexiv is disabled. Use Enable robot.")
         if not self.controls:
             return "Read-only session. Start Control Center with ./help/start.sh."
         if self.task_status != "idle":
@@ -665,7 +693,7 @@ class LegacyBackend(Backend):
                                "Joint-current estimate")
 
         raw = (fresh(self.readbacks, "mode", now) or "").strip()
-        cabinet = fresh(self.readbacks, "flexiv_cabinet", now)
+        cabinet = fresh(self.readbacks, "flexiv_cabinet", now, CABINET_LIFETIME)
         emergency_stop = raw.lower() == "estop" or (cabinet and cabinet[0])
         if not self.available(role):
             return ArmReadback(status="estop", native_mode=raw) if emergency_stop else super().arm_readback(role)
@@ -708,7 +736,7 @@ class LegacyBackend(Backend):
             self.task_cancel.set()
 
     def set_control_page(self, page):
-        role = {"Robot": ARM, "End effector": TOOL}.get(page)
+        role = {"Robot": ARM, "End Effector": TOOL}.get(page)
         if self.control_role != role:
             self.control_role = role
             self.control_requested = False
@@ -725,14 +753,17 @@ class LegacyBackend(Backend):
         if role == ARM and self.arm_model() == PULSA:
             return
         endpoint = "joint" if role == ARM else "rgi"
+        control_key = "control" if role == ARM else "tool_control"
         if (self.control_requested or endpoint in self.endpoints or self.manager_busy
                 or self.task_status != "idle" or self.task_busy()
-                or self.manager_snapshot.get("control", {}).get("running")):
+                or self.manager_snapshot.get(control_key, {}).get("running")):
             return
         self.control_requested = self.request_manager(role, "control")
 
     def ready(self, key):
         if key in PULSA_DASHBOARD and self.arm_model() != PULSA:
+            return False
+        if key in FLEXIV_MAINTENANCE and self.arm_model() == PULSA:
             return False
         role = TOOL if key in ("rgi", "tool_init", "tool_clear", "rgi_stop") else ARM
         device = self.managed_device(role) if self.managed else None
@@ -740,7 +771,7 @@ class LegacyBackend(Backend):
             self.manager_connected() and device is not None and device["state"] in ("Ready", "External")
         )
         return managed_ok and key in self.endpoints and (key in ("stop", "rgi_stop") or
-                (not self.pending and not self.stop_pending and not self.task_busy())) and allowed(
+                (not self.stop_pending and not self.task_busy())) and allowed(
             key, self.controls, self.task_status, self.readbacks
         )
 
@@ -764,11 +795,14 @@ class LegacyBackend(Backend):
             self.stop_pending = True
             self.stop_requested.set()
         else:
-            self.pending = True
+            if key not in ("rgi", "tool_init", "tool_clear"):
+                self.pending = True
             if key in ("delta", "pulsa_joints", "pulsa_movl"):
                 self.pulsa_motion_error = ""
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · waiting for controller reply"
+            if key in FLEXIV_MAINTENANCE:
+                self.flexiv_maintenance_reply = f"{FLEXIV_MAINTENANCE[key]} · waiting for controller reply"
             if key == "pulsa_global_speed":
                 self.pulsa_maintenance_reply = "Set global speed · waiting for controller reply"
             self.command_mailbox.append((key, payload))
@@ -793,8 +827,12 @@ class LegacyBackend(Backend):
             node = rclpy.create_node("anyplug_legacy_console", context=context)
             executor = SingleThreadedExecutor(context=context)
             executor.add_node(node)
+            in_flight = False
+
             def record(key, value):
+                nonlocal in_flight
                 if key == "result":
+                    in_flight = False
                     self.results.append(value)
                 else:
                     self.incoming[key] = (monotonic(), value)
@@ -826,12 +864,12 @@ class LegacyBackend(Backend):
                     record("flexiv_cabinet", state)
                 return state
 
-            subscribe("joint", "flexiv_ros2_interfaces/msg/FlexivJointState", "/robot/feedback_arm_joint",
+            subscribe("joint", "anyplug_interfaces/msg/FlexivJointState", "/robot/feedback_arm_joint",
                       lambda m: flexiv_only((tuple(m.position), tuple(m.velocity), tuple(m.effort))))
-            subscribe("tcp", "flexiv_ros2_interfaces/msg/FlexivTcpState", "/robot/feedback_arm_tcp", flexiv_tcp)
+            subscribe("tcp", "anyplug_interfaces/msg/FlexivTcpState", "/robot/feedback_arm_tcp", flexiv_tcp)
             subscribe("flexiv_flange", "geometry_msgs/msg/PoseStamped", "/robot/feedback_arm_flange",
                       lambda m: flexiv_only((m.header.frame_id, pose_values(m.pose))))
-            subscribe("cabinet", "flexiv_ros2_interfaces/msg/FlexivState", "/cabinet/io_stat", flexiv_cabinet)
+            subscribe("cabinet", "anyplug_interfaces/msg/FlexivState", "/cabinet/io_stat", flexiv_cabinet)
             def pulsa_only(kind, value):
                 if self._ros_arm_model() == PULSA:
                     record(kind, value)
@@ -850,8 +888,8 @@ class LegacyBackend(Backend):
                     record("dobot_dashboard", bool(msg.is_connected))
                     record("cabinet", (False, bool(msg.is_connected and msg.is_enable)))
 
-            watch_pulsa("dobot_msgs_v4/msg/RobotStatus", "/dobot_msgs_v4/msg/RobotStatus", pulsa_status)
-            watch_pulsa("dobot_msgs_v4/msg/ToolVectorActual", "/dobot_msgs_v4/msg/ToolVectorActual",
+            watch_pulsa("anyplug_interfaces/msg/RobotStatus", "/dobot_msgs/msg/RobotStatus", pulsa_status)
+            watch_pulsa("anyplug_interfaces/msg/ToolVectorActual", "/dobot_msgs/msg/ToolVectorActual",
                         lambda m: pulsa_only("tcp", (m.x / 1000., m.y / 1000., m.z / 1000.)))
             feed_due = 0.
 
@@ -875,8 +913,9 @@ class LegacyBackend(Backend):
             node.create_subscription(String, "/dobot_bringup_ros2/msg/FeedInfo", pulsa_feed,
                                      QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability))
             subscribe("mode", "std_msgs/msg/String", "/robot/status_mode", lambda m: flexiv_only(m.data))
-            subscribe("tool", "rgi_gripper_interfaces/msg/State", "/rgi_gripper_rot_driver/end_tool_dahuan_state_all",
-                      lambda m: (m.pos, m.rot_deg, m.ready, m.alarm))
+            subscribe("tool", "anyplug_interfaces/msg/RgiState", "/rgi_gripper_rot_driver/end_tool_dahuan_state_all",
+                      lambda m: (m.pos, m.rot_deg, m.ready, m.alarm, m.busy, m.force, m.speed,
+                                 m.rot_force, m.rot_speed, m.note))
             task_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             node.create_subscription(GoalStatusArray, STATUS_TOPIC,
                                      lambda m: record("task_action_state", "busy" if any(
@@ -1075,10 +1114,13 @@ class LegacyBackend(Backend):
                     except (ImportError, AttributeError, RuntimeError):
                         pass
                     pose_due = now + 1.
+                if in_flight:
+                    continue
                 try:
                     key, payload = self.command_mailbox.popleft()
                 except IndexError:
                     continue
+                in_flight = True
                 status = ros_task_status()
                 item = self.incoming.get("manager")
                 role = TOOL if key in ("rgi", "tool_init", "tool_clear") else ARM
@@ -1087,7 +1129,8 @@ class LegacyBackend(Backend):
                         d["id"] == role and d["state"] in ("Ready", "External")
                         for d in item[1].get("devices", []))
                 )
-                model_ok = key not in PULSA_DASHBOARD or self._ros_arm_model() == PULSA
+                model_ok = ((key not in PULSA_DASHBOARD or self._ros_arm_model() == PULSA)
+                            and (key not in FLEXIV_MAINTENANCE or self._ros_arm_model() != PULSA))
                 if managed_ok and model_ok and not self.stop_pending and not self.task_busy() and allowed(
                         key, self.controls, status, self.incoming):
                     self.request(node, clients, get_service, available, record, key, payload)
@@ -1199,7 +1242,12 @@ class LegacyBackend(Backend):
                 req.position_tolerance, req.rotation_tolerance = 10, 2
             reply_future = client.call_async(req)
             timer = None
-            if key == "stop" or key in PULSA_DASHBOARD:
+            timeout = (3. if key == "stop" or key in PULSA_DASHBOARD else
+                       20. if key in FLEXIV_MAINTENANCE else
+                       40. if key == "zero" else
+                       15. if key in ("mode", "reset") else
+                       25. if key in ("joint", "pose", "delta", "tool_delta") else None)
+            if timeout is not None:
                 def expired():
                     if not reply_future.done():
                         client.remove_pending_request(reply_future)
@@ -1208,7 +1256,7 @@ class LegacyBackend(Backend):
                                   "No controller reply. Check the reported mode before retrying.")
                         record("result", (key, False, detail))
 
-                timer = node.create_timer(3., expired)
+                timer = node.create_timer(timeout, expired)
 
             def done(future):
                 if timer is not None:

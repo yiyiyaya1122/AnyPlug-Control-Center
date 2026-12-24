@@ -15,7 +15,7 @@ CAPTIONS = {
     "vacuum": "Vacuum tool", "wrench": "Six-axis wrench", "speed": "Speed control",
     "linear_axis": "Linear axis", "rotation_axis": "Rotation axis",
 }
-KINDS = {"arm": "Robot", "tool": "End effector", "camera": "Camera",
+KINDS = {"arm": "Robot", "tool": "End Effector", "camera": "Camera",
          "force": "Force / torque", "conveyor": "Conveyor", "plc": "PLC"}
 
 
@@ -84,6 +84,7 @@ class Backend(QObject):
         self.health = {}
         self.filter_fault = False
         self.tool_axes = {}
+        self.tool_status = {}
         self.joint_rates = {}
 
     def log(self, level, role, module, message):

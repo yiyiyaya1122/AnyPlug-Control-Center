@@ -5,7 +5,7 @@ from pathlib import Path
 
 SLOTS = {
     "arm_main": ("arm", "Primary robot"),
-    "tool_main": ("tool", "End effector"),
+    "tool_main": ("tool", "End Effector"),
     "cam_0": ("camera", "Camera 0"),
     "cam_1": ("camera", "Camera 1"),
     "cam_3": ("camera", "Camera 3"),
@@ -142,14 +142,14 @@ def command(role, profile):
     model, config = profile["model"], profile["configuration"]
     if model == "dobot_pulsa7":
         return ("env", f"IP_address={config['address']}", f"DOBOT_TYPE={config.get('robot_type', 'cr5')}",
-                "ros2", "launch", "dobot_bringup_v4", "dobot_bringup_ros2.launch.py",
+                "ros2", "launch", "dobot_bringup", "dobot_bringup_ros2.launch.py",
                 f"auto_enable:={str(config.get('auto_enable', False)).lower()}")
     if model == "flexiv_rizon4":
         return ("ros2", "launch", "flexiv_ros2_driver", "flexiv_driver.launch.py",
                 f"robot_sn:={config['serial']}", f"auto_enable:={str(config['auto_enable']).lower()}",
                 f"feedback_rate:={config.get('feedback_rate', 40.0)}")
     if model == "dahuan_rgi":
-        return ("ros2", "launch", "rgi_gripper_cpp", "rgi_2_cpp.launch.py", f"port:={config['port']}",
+        return ("ros2", "launch", "rgi_gripper", "rgi_rot.launch.py", f"port:={config['port']}",
                 f"device_id:={config['device_id']}", f"baudrate:={config['baudrate']}")
     if model == "realsense_d405":
         options = {"initial_reset": "false", "depth_module.depth_profile": "640x480x15",

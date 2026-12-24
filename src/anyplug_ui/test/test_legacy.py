@@ -7,7 +7,8 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, QPointF, Qt
+from PyQt5.QtGui import QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
@@ -70,6 +71,29 @@ def test_rgb_stride_and_depth_decoding():
     assert image.pixelColor(1, 0).red() > 0
 
 
+def test_tool_buttons_stay_ready_after_a_move_command(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    backend = LegacyBackend(controls=True)
+    try:
+        backend.endpoints = {"rgi", "tool_init", "tool_clear", "rgi_stop"}
+        backend.task_status = "idle"
+        backend.readbacks = {
+            "cabinet": (monotonic(), (False, True)),
+            "tool": (monotonic(), (300, 90, True, 0)),
+        }
+        assert backend.ready("rgi")
+        assert backend.execute("rgi", ("line", 300))
+        assert not backend.pending
+        assert backend.ready("rgi")
+        assert backend.ready("tool_init")
+        assert backend.execute("rgi", ("rotation", 0))
+        assert backend.ready("rgi")
+    finally:
+        backend.close()
+        app.processEvents()
+
+
 def test_legacy_command_gating():
     assert axis_target("line", 300) == (300, 10024)
     assert axis_target("rotation", 90) == (-1, 90)
@@ -78,6 +102,11 @@ def test_legacy_command_gating():
         command_payload("joint", "nan,0,0,0,0,0,0")
     with pytest.raises(ValueError):
         command_payload("pose", "0,0,0,0,0,0,2")
+    assert command_payload("mode", "pose") == ("pose",)
+    assert command_payload("mode", "joint") == ("joint",)
+    assert command_payload("mode", "free") == ("free",)
+    with pytest.raises(ValueError):
+        command_payload("mode", "pose_max")
     assert command_payload("pulsa_global_speed", (30,)) == (30,)
     with pytest.raises(ValueError):
         command_payload("pulsa_global_speed", (0,))
@@ -91,14 +120,60 @@ def test_legacy_command_gating():
     assert allowed("joint", True, "idle", readbacks)
     assert not allowed("joint", True, "busy", readbacks)
     assert not allowed("joint", False, "idle", readbacks)
+    assert not allowed("flexiv_enable", True, "idle", readbacks)
+    assert allowed("flexiv_disable", True, "idle", readbacks)
+    readbacks["cabinet"] = (timestamp, (False, False))
+    assert allowed("flexiv_enable", True, "idle", readbacks)
+    assert not allowed("flexiv_disable", True, "idle", readbacks)
+    assert not allowed("joint", True, "idle", readbacks)
     readbacks["cabinet"] = (timestamp, (True, True))
     assert not allowed("rgi", True, "idle", readbacks)
+    assert not allowed("flexiv_enable", True, "idle", readbacks)
+    assert not allowed("flexiv_disable", True, "idle", readbacks)
+    readbacks["cabinet"] = (timestamp - 2.0, (False, True))
+    assert allowed("joint", True, "idle", readbacks)
+    readbacks["cabinet"] = (timestamp - 4.0, (False, True))
+    assert not allowed("joint", True, "idle", readbacks)
+
+
+def test_pending_flexiv_command_keeps_other_buttons_ready(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    backend = LegacyBackend(controls=True)
+    try:
+        now = monotonic()
+        backend.managed = False
+        backend.task_status = "idle"
+        backend.site_profiles = {"arm_main": {"model": "flexiv_rizon4"}}
+        backend.endpoints = {"joint", "pose", "mode", "delta", "stop", "zero", "reset"}
+        backend.readbacks = {
+            "cabinet": (now, (False, True)),
+            "joint": (now, ((0,) * 7, (), ())),
+            "tcp": (now, (0,) * 7),
+        }
+        backend.pending = True
+        assert backend.ready("joint")
+        assert backend.ready("pose")
+        assert backend.ready("mode")
+        assert backend.ready("delta")
+        assert backend.ready("zero")
+        panel = LegacyArmPanel(backend)
+        panel.refresh()
+        assert panel.buttons["joint"].isEnabled()
+        assert panel.buttons["pose"].isEnabled()
+        assert panel.buttons["mode"].isEnabled()
+        assert panel.buttons["zero"].isEnabled()
+        assert panel.nudges[("x", 1)].isEnabled()
+        panel.close()
+    finally:
+        backend.close()
+        app.processEvents()
 
 
 def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch):
     rclpy = pytest.importorskip("rclpy")
-    flexiv = pytest.importorskip("flexiv_ros2_interfaces.msg")
-    rgi = pytest.importorskip("rgi_gripper_interfaces.msg")
+    flexiv = pytest.importorskip("anyplug_interfaces.msg")
+    rgi = pytest.importorskip("anyplug_interfaces.msg")
     services = pytest.importorskip("plug_interface.srv")
     from geometry_msgs.msg import PoseStamped
     from sensor_msgs.msg import Image
@@ -139,7 +214,7 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     reported_mode = "joint_impedance_tracking"
     wrench = (-1.75, -.127, -.249, -.131, .765, .038)
     cabinet = node.create_publisher(flexiv.FlexivState, "/cabinet/io_stat", 5)
-    tool = node.create_publisher(rgi.State, "/rgi_gripper_rot_driver/end_tool_dahuan_state_all", 5)
+    tool = node.create_publisher(rgi.RgiState, "/rgi_gripper_rot_driver/end_tool_dahuan_state_all", 5)
     rgb = node.create_publisher(Image, "/cam_0/color/image_rect_raw", 1)
     backend = LegacyBackend(controls=True)
 
@@ -151,7 +226,7 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
             tcp.publish(flexiv.FlexivTcpState(wrench_tcp=wrench))
             modes.publish(String(data=reported_mode))
             cabinet.publish(flexiv.FlexivState(is_enable=True, is_estop=False))
-            tool.publish(rgi.State(ready=True, pos=300, rot_deg=90))
+            tool.publish(rgi.RgiState(ready=True, pos=300, rot_deg=90))
             rgb.publish(Image(height=1, width=1, step=3, encoding="rgb8", data=[4, 50, 100]))
             executor.spin_once(timeout_sec=.012)
             QTest.qWait(20)
@@ -189,10 +264,75 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
         app.processEvents()
 
 
+def test_flexiv_enable_and_disable_use_arm_trigger_services(monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    flexiv = pytest.importorskip("anyplug_interfaces.msg")
+    trigger = pytest.importorskip("std_srvs.srv")
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(190 + os.getpid() % 28))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    context = Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node("anyplug_fake_flexiv_power", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    enabled, calls = False, []
+
+    def enable(_request, response):
+        nonlocal enabled
+        calls.append("enable")
+        enabled = True
+        response.success, response.message = True, "Robot enabled"
+        return response
+
+    def disable(_request, response):
+        nonlocal enabled
+        calls.append("disable")
+        enabled = False
+        response.success, response.message = True, "Robot disabled"
+        return response
+
+    node.create_service(trigger.Trigger, "/arm/enable", enable)
+    node.create_service(trigger.Trigger, "/arm/disable", disable)
+    joint = node.create_publisher(flexiv.FlexivJointState, "/robot/feedback_arm_joint", 5)
+    cabinet = node.create_publisher(flexiv.FlexivState, "/cabinet/io_stat", 5)
+    backend = LegacyBackend(controls=True)
+
+    def wait(predicate):
+        end = monotonic() + 10.
+        while monotonic() < end and not predicate():
+            joint.publish(flexiv.FlexivJointState(position=[0.1]*7))
+            cabinet.publish(flexiv.FlexivState(is_enable=enabled, is_estop=False))
+            executor.spin_once(timeout_sec=.012)
+            QTest.qWait(20)
+        assert predicate(), list(backend.events)
+
+    try:
+        wait(lambda: "flexiv_enable" in backend.endpoints and backend.ready("flexiv_enable"))
+        assert not backend.ready("flexiv_disable")
+        assert backend.execute("flexiv_enable")
+        wait(lambda: enabled and not backend.pending and backend.ready("flexiv_disable"))
+        assert not backend.ready("flexiv_enable")
+        assert "Enable robot" in backend.flexiv_maintenance_reply
+        assert backend.execute("flexiv_disable")
+        wait(lambda: not enabled and backend.ready("flexiv_enable"))
+        assert not backend.ready("flexiv_disable")
+        assert calls == ["enable", "disable"]
+    finally:
+        backend.close()
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()
+        app.processEvents()
+
+
 def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
     rclpy = pytest.importorskip("rclpy")
-    msgs = pytest.importorskip("dobot_msgs_v4.msg")
-    srv = pytest.importorskip("dobot_msgs_v4.srv")
+    msgs = pytest.importorskip("anyplug_interfaces.msg")
+    srv = pytest.importorskip("anyplug_interfaces.srv")
     pytest.importorskip("anyplug_interfaces.action")
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
@@ -212,7 +352,7 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
     wrench_feed = {}
     prefix = "/dobot_bringup_ros2"
     feed = node.create_publisher(String, prefix + "/msg/FeedInfo", 1)
-    status = node.create_publisher(msgs.RobotStatus, "/dobot_msgs_v4/msg/RobotStatus", 1)
+    status = node.create_publisher(msgs.RobotStatus, "/dobot_msgs/msg/RobotStatus", 1)
     joints = node.create_publisher(JointState, "/joint_states_robot", 1)
     manager = node.create_publisher(String, "/anyplug/device_manager/status",
                                     QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
@@ -358,6 +498,8 @@ def test_base_step_buttons_send_one_base_frame_movel():
     panel.resize(280, 640)
     panel.show()
     app.processEvents()
+    assert panel.nudges[("x", 1)].text() == "+x"
+    assert panel.nudges[("x", -1)].text() == "-x"
     assert panel.nudges[("x", 1)].isEnabled()
     QTest.mouseClick(panel.nudges[("x", 1)], Qt.LeftButton)
     panel.step.setValue(5)
@@ -377,8 +519,8 @@ def test_base_step_buttons_send_one_base_frame_movel():
 def test_pulsa_steps_use_the_cr_relative_move_service():
     assert dobot_offsets(command_payload("delta", base_step("x", 1, 10))) == (10, 0, 0, 0, 0, 0)
     services = {
-        "/dobot_bringup_ros2/srv/RelMovLUser": ("dobot_msgs_v4/srv/RelMovLUser",),
-        "/dobot_bringup_ros2/srv/Stop": ("dobot_msgs_v4/srv/Stop",),
+        "/dobot_bringup_ros2/srv/RelMovLUser": ("anyplug_interfaces/srv/RelMovLUser",),
+        "/dobot_bringup_ros2/srv/Stop": ("anyplug_interfaces/srv/Stop",),
         "/task_handle_node/arm_movel": ("plug_interface/srv/ArmMovel",),
     }
     pulsa = discover_services(services, "dobot_pulsa7")
@@ -389,11 +531,11 @@ def test_pulsa_steps_use_the_cr_relative_move_service():
     assert "stop" not in flexiv
     drag_services = {
         **services,
-        "/dobot_bringup_ros2/srv/EnableRobot": ("dobot_msgs_v4/srv/EnableRobot",),
-        "/dobot_bringup_ros2/srv/DisableRobot": ("dobot_msgs_v4/srv/DisableRobot",),
-        "/dobot_bringup_ros2/srv/StartDrag": ("dobot_msgs_v4/srv/StartDrag",),
-        "/dobot_bringup_ros2/srv/StopDrag": ("dobot_msgs_v4/srv/StopDrag",),
-        "/dobot_bringup_ros2/srv/SpeedFactor": ("dobot_msgs_v4/srv/SpeedFactor",),
+        "/dobot_bringup_ros2/srv/EnableRobot": ("anyplug_interfaces/srv/EnableRobot",),
+        "/dobot_bringup_ros2/srv/DisableRobot": ("anyplug_interfaces/srv/DisableRobot",),
+        "/dobot_bringup_ros2/srv/StartDrag": ("anyplug_interfaces/srv/StartDrag",),
+        "/dobot_bringup_ros2/srv/StopDrag": ("anyplug_interfaces/srv/StopDrag",),
+        "/dobot_bringup_ros2/srv/SpeedFactor": ("anyplug_interfaces/srv/SpeedFactor",),
     }
     dragged = discover_services(drag_services, "dobot_pulsa7")
     assert dragged["pulsa_enable"][0].endswith("/EnableRobot")
@@ -404,9 +546,35 @@ def test_pulsa_steps_use_the_cr_relative_move_service():
     assert "pulsa_drag" not in discover_services(drag_services, "flexiv_rizon4")
     assert "pulsa_global_speed" not in discover_services(drag_services, "flexiv_rizon4")
     assert "pulsa_disable" not in discover_services(drag_services, "flexiv_rizon4")
-    movl_services = {**services, "/dobot_bringup_ros2/srv/MovL": ("dobot_msgs_v4/srv/MovL",)}
+    flexiv_power = {
+        "/arm/enable": ("std_srvs/srv/Trigger",),
+        "/arm/disable": ("std_srvs/srv/Trigger",),
+        "/arm/zero_force_torque_sensors": ("std_srvs/srv/Trigger",),
+    }
+    discovered = discover_services(flexiv_power, "flexiv_rizon4")
+    assert discovered["flexiv_enable"][0] == "/arm/enable"
+    assert discovered["flexiv_disable"][0] == "/arm/disable"
+    assert "flexiv_enable" not in discover_services(flexiv_power, "dobot_pulsa7")
+    assert "flexiv_disable" not in discover_services(flexiv_power, "dobot_pulsa7")
+    movl_services = {**services, "/dobot_bringup_ros2/srv/MovL": ("anyplug_interfaces/srv/MovL",)}
     assert discover_services(movl_services, "dobot_pulsa7")["pulsa_movl"][0].endswith("/MovL")
     assert "pulsa_movl" not in discover_services(movl_services, "flexiv_rizon4")
+
+
+def test_rgi_keeps_an_endpoint_when_both_tool_services_are_present():
+    both = {
+        "/task_handle_node/tool_dahunn_ctrl": ("plug_interface/srv/ToolDahunnCtrl",),
+        "/tool_control_service/tool_dahunn_ctrl": ("plug_interface/srv/ToolDahunnCtrl",),
+        "/rgi_gripper_rot_driver/manual_init": ("std_srvs/srv/Trigger",),
+        "/rgi_gripper_rot_driver/clear_alarm": ("std_srvs/srv/Trigger",),
+    }
+    found = discover_services(both, "flexiv_rizon4")
+    assert found["rgi"][0] == "/tool_control_service/tool_dahunn_ctrl"
+    assert found["tool_init"][0] == "/rgi_gripper_rot_driver/manual_init"
+    legacy_only = discover_services({
+        "/task_handle_node/tool_dahunn_ctrl": ("plug_interface/srv/ToolDahunnCtrl",),
+    }, "flexiv_rizon4")
+    assert legacy_only["rgi"][0] == "/task_handle_node/tool_dahunn_ctrl"
 
 
 def test_pulsa_joint_angles_are_sent_relative_to_feedback():
@@ -419,8 +587,8 @@ def test_pulsa_joint_angles_are_sent_relative_to_feedback():
     assert wide == pytest.approx((60, 0, 0, 0, 0, 0), abs=1e-6)
     assert command_payload("pulsa_joints", (20, *wide))[1] == pytest.approx(60)
     services = {
-        "/dobot_bringup_ros2/srv/RelJointMovJ": ("dobot_msgs_v4/srv/RelJointMovJ",),
-        "/dobot_bringup_ros2/srv/VelJ": ("dobot_msgs_v4/srv/VelJ",),
+        "/dobot_bringup_ros2/srv/RelJointMovJ": ("anyplug_interfaces/srv/RelJointMovJ",),
+        "/dobot_bringup_ros2/srv/VelJ": ("anyplug_interfaces/srv/VelJ",),
     }
     found = discover_services(services, "dobot_pulsa7")
     assert found["pulsa_joints"][0].endswith("RelJointMovJ")
@@ -563,6 +731,59 @@ def test_pulsa_pose_line_sends_movl_in_mm_and_degrees():
     app.processEvents()
 
 
+def _wheel(widget, delta=120):
+    pos = QPointF(widget.rect().center())
+    event = QWheelEvent(
+        pos, widget.mapToGlobal(pos.toPoint()), QPoint(0, 0), QPoint(0, delta),
+        Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def test_base_step_ignores_wheel_and_keeps_manual_edit():
+    app = QApplication.instance() or QApplication([])
+
+    class Fake:
+        model = "flexiv_rizon4"
+
+        def ready(self, key):
+            return False
+
+        def arm_model(self):
+            return self.model
+
+        def arm_control_reason(self):
+            return "ready"
+
+        readbacks = {}
+
+    panel = LegacyArmPanel(Fake())
+    panel.show()
+    app.processEvents()
+    assert panel.step.value() == 10
+    _wheel(panel.step, 120)
+    _wheel(panel.step, -120)
+    assert panel.step.value() == 10
+    panel.step.setFocus()
+    QTest.keyClick(panel.step, Qt.Key_A, Qt.ControlModifier)
+    QTest.keyClicks(panel.step, "18")
+    QTest.keyClick(panel.step, Qt.Key_Return)
+    app.processEvents()
+    assert panel.step.value() == 18
+    panel.step.stepUp()
+    assert panel.step.value() == 19
+    backend_model = Fake()
+    backend_model.model = "dobot_pulsa7"
+    panel.backend = backend_model
+    panel.refresh()
+    app.processEvents()
+    _wheel(panel.step, 120)
+    assert panel.step.value() == 19
+    panel.close()
+    panel.deleteLater()
+    app.processEvents()
+
+
 def test_motion_panel_shows_only_the_configured_arm_model():
     app = QApplication.instance() or QApplication([])
 
@@ -586,12 +807,35 @@ def test_motion_panel_shows_only_the_configured_arm_model():
     app.processEvents()
     assert panel.flexiv_box.isVisible()
     assert not panel.joint_box.isVisible()
+    assert panel.flexiv_joint_line.placeholderText() == "j1, j2, j3, j4, j5, j6, j7"
+    assert panel.flexiv_pose_line.placeholderText() == "x, y, z, qx, qy, qz, qw"
+    assert "delta" not in panel.buttons
+    assert "tool_delta" not in panel.buttons
     assert panel.nudges[("z", 1)].isVisible()
+    assert panel.nudges[("z", 1)].text() == "+z"
+    assert panel.flexiv_maintenance.isVisible()
+    assert panel.flexiv_mode.isVisible()
+    assert panel.mode.count() == 3
+    assert [panel.mode.itemData(i) for i in range(panel.mode.count())] == ["pose", "joint", "free"]
+    assert panel.buttons["zero"].text() == "外力清零"
+    assert panel.buttons["zero"].isVisible()
+    assert panel.flexiv_maintenance.y() < panel.flexiv_mode.y()
+    assert panel.flexiv_mode.y() < panel.nudges[("x", 1)].y()
+    assert not panel.pulsa_maintenance.isVisible()
+    assert panel.buttons["flexiv_enable"].isVisible()
+    assert panel.buttons["flexiv_disable"].isVisible()
+    assert panel.buttons["flexiv_enable"].text() == "Enable robot"
+    assert panel.buttons["flexiv_disable"].text() == "Disable robot"
     backend.model = "dobot_pulsa7"
     panel.refresh()
     assert panel.joint_box.isVisible()
     assert not panel.flexiv_box.isVisible()
+    assert panel.joint_line.placeholderText() == "j1, j2, j3, j4, j5, j6"
+    assert panel.pose_line.placeholderText() == "x, y, z, rx, ry, rz"
     assert panel.pulsa_maintenance.isVisible()
+    assert not panel.flexiv_maintenance.isVisible()
+    assert not panel.flexiv_mode.isVisible()
+    assert not panel.buttons["flexiv_enable"].isVisible()
     assert panel.buttons["pulsa_enable"].text() == "Enable robot"
     assert panel.buttons["pulsa_disable"].text() == "Disable robot"
     assert panel.buttons["pulsa_drag"].text() == "Start drag"
@@ -659,6 +903,7 @@ def test_controller_status_explains_estop_and_disabled_state():
     assert "E-stop active" in LegacyBackend.arm_control_reason(backend)
     backend.readbacks["cabinet"] = (monotonic(), (False, False))
     assert "disabled" in LegacyBackend.arm_control_reason(backend)
+    assert "Enable robot" in LegacyBackend.arm_control_reason(backend)
     backend.managed_device = lambda role: {"saved": {"model": "dobot_pulsa7"}}
     backend.readbacks = {}
     backend.endpoints = set()
@@ -715,7 +960,7 @@ def test_managed_control_services_are_prepared_once_for_the_selected_device(monk
         backend.set_control_page("Robot")
         backend.prepare_control_services()
         assert not calls
-        backend.set_control_page("End effector")
+        backend.set_control_page("End Effector")
         backend.task_status = "busy"
         backend.prepare_control_services()
         assert not calls

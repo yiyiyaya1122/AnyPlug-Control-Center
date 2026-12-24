@@ -45,8 +45,11 @@ def card(*items):
     return frame
 
 
-def csv_numbers(values, places):
-    return ",".join(f"{value:.{places}f}".rstrip("0").rstrip(".") for value in values)
+def csv_numbers(values, places, *, trim=True):
+    formatted = (f"{value:.{places}f}" for value in values)
+    if trim:
+        formatted = (text.rstrip("0").rstrip(".") for text in formatted)
+    return ",".join(formatted)
 
 
 def compact_chip(text, accessible):
@@ -175,14 +178,14 @@ class RobotStatePanel(QWidget):
         if flange and flange[2] and all(map(isfinite, flange[2])):
             frame, rotation, values = flange
             xyz_unit = "mm" if rotation == "Rx,Ry,Rz °" else "m"
-            reference = f"{frame or 'Frame unavailable'} · X,Y,Z ({xyz_unit})"
+            reference = f"{frame or 'Frame unavailable'} · x,y,z ({xyz_unit})"
             if rotation:
-                reference += f" · {rotation}"
-            pose = csv_numbers(values, 6)
+                reference += f" · {rotation.lower()}"
+            pose = csv_numbers(values, 4, trim=False)
         self.flange_reference.setText(reference)
         self.set_readback("flange", pose)
-        self.set_readback("rad", csv_numbers(positions or (), 6))
-        self.set_readback("deg", csv_numbers(map(degrees, positions or ()), 4))
+        self.set_readback("rad", csv_numbers(positions or (), 4, trim=False))
+        self.set_readback("deg", csv_numbers(map(degrees, positions or ()), 4, trim=False))
 
         source = readback.wrench_source if readback.wrench else "Feedback unavailable"
         self.wrench_source.setText(f"Force N · Torque N·m · {source}")

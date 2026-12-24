@@ -2,12 +2,12 @@ import os
 from math import degrees, isfinite
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, Qt
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFrame,
+    QApplication, QCheckBox, QComboBox, QDialog, QFrame,
     QLabel, QLineEdit, QMenu, QPushButton, QProgressBar, QScrollArea,
-    QSizePolicy, QSlider, QSpinBox, QSplitter,
+    QGridLayout, QHBoxLayout, QSizePolicy, QSlider, QSpinBox, QSplitter,
     QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -22,7 +22,7 @@ from .widgets import (
 )
 
 
-KIND_PAGE = {"arm": "Robot", "tool": "End effector", "camera": "Cameras",
+KIND_PAGE = {"arm": "Robot", "tool": "End Effector", "camera": "Cameras",
              "force": "Force / Torque", "conveyor": "Conveyor", "plc": "Diagnostics"}
 
 
@@ -103,6 +103,17 @@ def confirm_global_speed(parent, ratio):
         current = reader()
     dialog = SpeedConfirmDialog(parent, ratio, current)
     return dialog.exec_() == QDialog.Accepted
+
+
+class ManualSpinBox(QSpinBox):
+    """Keep wheel scrolling from changing the value; typing and arrows still work."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
 
 
 class HintLineEdit(QLineEdit):
@@ -350,22 +361,18 @@ class LegacyArmPanel(QWidget):
         super().__init__()
         self.backend = backend
         self.mode = QComboBox()
-        for title, name in (("Cartesian tracking", "pose"), ("Cartesian high speed", "pose_max"),
-                            ("Joint tracking", "joint"), ("Free drive", "free")):
+        for title, name in (("Cartesian tracking", "pose"), ("Joint tracking", "joint"),
+                            ("Free drive", "free")):
             self.mode.addItem(title, name)
         self.buttons = {}
         def control(key, title, payload=None):
             button = action(title, lambda: backend.execute(key, payload() if payload else None))
             self.buttons[key] = button
             return button
-        self.flexiv_joint_line = HintLineEdit("J1, J2, J3, J4, J5, J6, J7")
+        self.flexiv_joint_line = HintLineEdit("j1, j2, j3, j4, j5, j6, j7")
         self.flexiv_joint_line.setToolTip("Seven absolute joint angles in radians, separated by commas or spaces.")
-        self.flexiv_pose_line = HintLineEdit("X, Y, Z, Qx, Qy, Qz, Qw")
+        self.flexiv_pose_line = HintLineEdit("x, y, z, qx, qy, qz, qw")
         self.flexiv_pose_line.setToolTip("TCP pose in metres and a normalized XYZW quaternion.")
-        self.flexiv_delta_line = HintLineEdit("dx, dy, dz, drx, dry, drz")
-        self.flexiv_delta_line.setToolTip("Base-frame relative MoveL in metres and radians.")
-        self.flexiv_tool_delta_line = HintLineEdit("dx, dy, dz, drx, dry, drz")
-        self.flexiv_tool_delta_line.setToolTip("Tool-frame relative MoveL in metres and radians.")
 
         def send_flexiv(key, edit):
             text = edit.text().replace(" ", ",")
@@ -393,17 +400,27 @@ class LegacyArmPanel(QWidget):
 
         joint_move = action("Move to joints", lambda: send_flexiv("joint", self.flexiv_joint_line), "primary")
         pose_move = action("Move to pose", lambda: send_flexiv("pose", self.flexiv_pose_line), "primary")
-        delta_move = action("Send", lambda: send_flexiv("delta", self.flexiv_delta_line), "primary")
-        tool_delta_move = action("Send", lambda: send_flexiv("tool_delta", self.flexiv_tool_delta_line), "primary")
         self.buttons["joint"] = joint_move
         self.buttons["pose"] = pose_move
-        self.buttons["delta"] = delta_move
-        self.buttons["tool_delta"] = tool_delta_move
+        self.flexiv_maintenance_reply = label("", "muted", wrap=True)
+        flexiv_enable = control("flexiv_enable", "Enable robot")
+        flexiv_enable.setObjectName("primary")
+        flexiv_enable.setToolTip("Enable the Flexiv servos. Available while the robot is disabled.")
+        flexiv_disable = control("flexiv_disable", "Disable robot")
+        flexiv_disable.setToolTip("Disable the Flexiv servos and lock the joint brakes.")
+        self.flexiv_maintenance = control_card(
+            "Robot",
+            row(flexiv_enable, flexiv_disable),
+            self.flexiv_maintenance_reply,
+        )
+        zero_force = control("zero", "外力清零")
+        zero_force.setToolTip("Zero the arm force/torque sensors. Keep the tool unloaded.")
+        self.flexiv_mode = control_card(
+            "Controller",
+            row(self.mode, control("mode", "Apply", self.mode.currentData)),
+            zero_force,
+        )
         flexiv = column(
-            control_card(
-                "Controller",
-                row(self.mode, control("mode", "Apply", self.mode.currentData)),
-            ),
             control_card(
                 "Joint target · rad",
                 self.flexiv_joint_line,
@@ -414,17 +431,7 @@ class LegacyArmPanel(QWidget):
                 self.flexiv_pose_line,
                 row(action("Use current pose", use_flexiv_pose), pose_move),
             ),
-            control_card(
-                "Base relative MoveL · m, rad",
-                self.flexiv_delta_line,
-                row(delta_move),
-            ),
-            control_card(
-                "Tool relative MoveL · m, rad",
-                self.flexiv_tool_delta_line,
-                row(tool_delta_move),
-            ),
-            row(control("reset", "Reset pose"), control("zero", "Zero F/T")),
+            control("reset", "Reset pose"),
             spacing=8,
         )
         layout = column(spacing=8)
@@ -464,12 +471,16 @@ class LegacyArmPanel(QWidget):
             self.maintenance_reply,
         )
         self.pulsa_maintenance.hide()
+        self.flexiv_maintenance.hide()
+        self.flexiv_mode.hide()
         layout.addWidget(self.pulsa_maintenance)
-        self.step = QSpinBox()
+        layout.addWidget(self.flexiv_maintenance)
+        layout.addWidget(self.flexiv_mode)
+        self.step = ManualSpinBox()
         self.step.setRange(1, 50)
         self.step.setValue(10)
         self.step.setSuffix(" mm")
-        self.step.setToolTip("Distance of one base-frame MoveL")
+        self.step.setToolTip("Distance of one base-frame MoveL. Type a value or use the arrows.")
         self.nudges = {}
         self.nudge_titles = {}
 
@@ -479,9 +490,9 @@ class LegacyArmPanel(QWidget):
             return send
 
         for axis, sign, title in (
-            ("x", 1, "Forward +X"), ("x", -1, "Back −X"),
-            ("y", 1, "Left +Y"), ("y", -1, "Right −Y"),
-            ("z", 1, "Up +Z"), ("z", -1, "Down −Z"),
+            ("x", 1, "Forward +x"), ("x", -1, "Back -x"),
+            ("y", 1, "Left +y"), ("y", -1, "Right -y"),
+            ("z", 1, "Up +z"), ("z", -1, "Down -z"),
         ):
             button = action(title, nudge(axis, sign))
             button.setToolTip("One click sends one base-frame MoveL.")
@@ -495,8 +506,8 @@ class LegacyArmPanel(QWidget):
         layout.addLayout(row(self.nudges[("y", 1)], self.nudges[("y", -1)]))
         layout.addLayout(row(self.nudges[("z", 1)], self.nudges[("z", -1)]))
         self.pose_note = ""
-        self.pose_line = HintLineEdit("X, Y, Z, Rx, Ry, Rz")
-        self.pose_line.setToolTip("X, Y, Z in millimetres and Rx, Ry, Rz in degrees, user=0 tool=0.")
+        self.pose_line = HintLineEdit("x, y, z, rx, ry, rz")
+        self.pose_line.setToolTip("x, y, z in millimetres and rx, ry, rz in degrees, user=0 tool=0.")
         self.pose_speed = QSpinBox()
         self.pose_speed.setRange(1, 100)
         self.pose_speed.setValue(10)
@@ -537,7 +548,7 @@ class LegacyArmPanel(QWidget):
         pose_layout.addLayout(row(pose_current, pose_move))
 
         self.joint_note = ""
-        self.joint_line = HintLineEdit("J1, J2, J3, J4, J5, J6")
+        self.joint_line = HintLineEdit("j1, j2, j3, j4, j5, j6")
         self.joint_line.setToolTip("Six absolute joint angles in degrees, separated by commas or spaces.")
         self.joint_speed = QSpinBox()
         self.joint_speed.setRange(1, 100)
@@ -607,13 +618,17 @@ class LegacyArmPanel(QWidget):
         model = getattr(self.backend, "arm_model", lambda: "")()
         pulsa = model == PULSA
         self.pulsa_maintenance.setVisible(pulsa)
+        self.flexiv_maintenance.setVisible(model == "flexiv_rizon4")
+        self.flexiv_mode.setVisible(model == "flexiv_rizon4")
         if pulsa:
             self.maintenance_reply.setText(getattr(self.backend, "pulsa_maintenance_reply", ""))
+        elif model == "flexiv_rizon4":
+            self.flexiv_maintenance_reply.setText(getattr(self.backend, "flexiv_maintenance_reply", ""))
         self.step_label.setText("Dobot base step · user=0" if pulsa else "Base step")
         for (axis, sign), button in self.nudges.items():
             button.setEnabled(step_ready)
-            sign_label = "+" if sign > 0 else "−"
-            title = f"{sign_label}{axis.upper()}"
+            sign_label = "+" if sign > 0 else "-"
+            title = f"{sign_label}{axis}"
             if button.text() != title:
                 button.setText(title)
         for name, panel in self.model_panels.items():
@@ -643,7 +658,7 @@ class Robot(DevicePage):
         state_scroll.setMinimumWidth(352)
         control_scroll = scroll(control)
         control_scroll.setMinimumWidth(292)
-        self.put(split(Qt.Horizontal, state_scroll, panel("Robot model", self.scene, scene_tools(self.scene)),
+        self.put(split(Qt.Horizontal, state_scroll, panel("Robot Model", self.scene, scene_tools(self.scene)),
                        control_scroll, sizes=[360, 500, 318]))
         self.wire()
 
@@ -672,8 +687,78 @@ class Robot(DevicePage):
 
 class Tool(DevicePage):
     def __init__(self, backend):
-        super().__init__(backend, "End effector", "Tool capabilities, command feedback and TCP availability", "tool")
-        self.info = label("", wrap=True)
+        super().__init__(backend, "End Effector", "Device identity, axis feedback and tool commands", "tool")
+        self.info_fields = {}
+        self.info_rows = {}
+        self.range_tiles = {}
+        self.info_fields["model"] = label("—", "toolInfoModel")
+        self.info_fields["vendor"] = label("—", "muted")
+        self.info_fields["axes"] = label("—", "chip")
+        self.info_fields["axes"].setAlignment(Qt.AlignCenter)
+        self.info_fields["axes"].setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        identity = QFrame(objectName="robotStateCard")
+        identity.setLayout(column(
+            label("Device", "caption"),
+            self.info_fields["model"],
+            self.info_fields["vendor"],
+            self.info_fields["axes"],
+            spacing=4,
+        ))
+        identity.layout().setContentsMargins(10, 8, 10, 10)
+        self.info_rows["model"] = (self.info_fields["model"], self.info_fields["model"])
+        self.info_rows["vendor"] = (self.info_fields["vendor"], self.info_fields["vendor"])
+        self.info_rows["axes"] = (self.info_fields["axes"], self.info_fields["axes"])
+
+        ranges = QHBoxLayout()
+        ranges.setContentsMargins(0, 0, 0, 0)
+        ranges.setSpacing(8)
+        for key, title in (("linear", "Linear range"), ("rotary", "Rotary range")):
+            caption = label(title, "caption")
+            value = label("—", "toolInfoValue")
+            tile = QFrame(objectName="robotStateCard")
+            tile.setLayout(column(caption, value, spacing=3))
+            tile.layout().setContentsMargins(10, 8, 10, 9)
+            ranges.addWidget(tile, 1)
+            self.info_fields[key] = value
+            self.info_rows[key] = (caption, value)
+            self.range_tiles[key] = tile
+        motion = QFrame(objectName="robotStateCard")
+        motion_layout = column(label("Motion", "caption"), spacing=8)
+        motion_layout.addLayout(ranges)
+        motion.setLayout(motion_layout)
+        motion.layout().setContentsMargins(10, 8, 10, 10)
+
+        connection = QGridLayout()
+        connection.setContentsMargins(0, 0, 0, 0)
+        connection.setHorizontalSpacing(10)
+        connection.setVerticalSpacing(6)
+        for index, (key, title) in enumerate((("device_id", "Modbus address"), ("baudrate", "Baud rate"))):
+            caption = label(title, "caption")
+            value = label("—", "toolInfoValue")
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            connection.addWidget(caption, index, 0)
+            connection.addWidget(value, index, 1)
+            self.info_fields[key] = value
+            self.info_rows[key] = (caption, value)
+        port_caption = label("Serial port", "caption")
+        self.port_copy = QPushButton("Copy", objectName="robotStateCopy")
+        self.port_copy.setCursor(Qt.PointingHandCursor)
+        self.port_copy.clicked.connect(self.copy_serial_port)
+        port_value = label("—", "toolInfoPort", wrap=True)
+        port_value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        connection.addLayout(row(port_caption, None, self.port_copy), 2, 0, 1, 2)
+        connection.addWidget(port_value, 3, 0, 1, 2)
+        connection.setColumnStretch(1, 1)
+        self.info_fields["port"] = port_value
+        self.info_rows["port"] = (port_caption, port_value)
+        link = QFrame(objectName="robotStateCard")
+        link_layout = column(label("Connection", "caption"), spacing=8)
+        link_layout.addLayout(connection)
+        link.setLayout(link_layout)
+        link.layout().setContentsMargins(10, 8, 10, 10)
+
+        self.info_panel = QWidget(objectName="toolInfo")
+        self.info_panel.setLayout(column(identity, motion, link, None, spacing=8))
         self.motion = QProgressBar()
         self.motion.setRange(0, 100)
         self.motion.setFormat("%p%")
@@ -686,6 +771,21 @@ class Tool(DevicePage):
         self.apply_ = action("Apply target", lambda: self.command(self.target.value()/100))
         self.reason = label("", "muted", wrap=True)
         self.axes = label("Axis feedback unavailable", "mono", wrap=True)
+        self.feedback = {}
+        feedback = QGridLayout()
+        feedback.setContentsMargins(0, 0, 0, 0)
+        feedback.setHorizontalSpacing(12)
+        feedback.setVerticalSpacing(4)
+        for index, (key, title) in enumerate((
+                ("position", "Position"), ("rotation", "Rotation"), ("status", "Status"),
+                ("grip", "Grip force / speed"), ("rotate", "Rotation force / speed"))):
+            value = label("—", "mono")
+            value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            feedback.addWidget(label(title, "caption"), index, 0)
+            feedback.addWidget(value, index, 1)
+            self.feedback[key] = value
+        self.feedback_panel = QWidget()
+        self.feedback_panel.setLayout(feedback)
         self.line_target = QSpinBox()
         self.line_target.setRange(0, 1000)
         self.rot_target = QSpinBox()
@@ -708,18 +808,71 @@ class Tool(DevicePage):
         self.maintenance.setVisible(getattr(backend, "legacy", False))
         if not getattr(backend, "legacy", False):
             self.maintenance.setEnabled(False)
-        readback = column(self.value, self.axes)
+        readback = column(self.value, self.feedback_panel, self.axes)
         readback.addWidget(self.preview, 1)
         readback.addWidget(self.motion)
         readback.addWidget(label("TCP / payload: N/A", "muted"))
         self.put(split(Qt.Horizontal,
-                       panel("Tool information", wrap(column(self.info, None))),
-                       panel("Tool state", wrap(readback)),
-                       scroll(panel("Tool control", wrap(column(row(self.open, self.close_), self.target, self.apply_,
+                       panel("Tool Information", wrap(column(self.info_panel, None))),
+                       panel("Tool State", wrap(readback)),
+                       scroll(panel("Tool Control", wrap(column(row(self.open, self.close_), self.target, self.apply_,
                                                                     self.axis_controls, self.maintenance,
                                                                     self.reason, None)))),
                        sizes=[300, 410, 285]))
         self.wire()
+
+    @staticmethod
+    def _force_speed(force, speed):
+        if force is None or speed is None:
+            return "—"
+        return f"{int(force)} / {int(speed)} %"
+
+    @staticmethod
+    def _tool_config(backend, device):
+        finder = getattr(backend, "managed_device", None)
+        managed = finder(device.role) if finder and device else None
+        profile = (managed or {}).get("active") or (managed or {}).get("saved") or {}
+        config = dict(profile.get("configuration") or {})
+        if config:
+            return config
+        spec = getattr(backend, "site_profiles", {}).get(device.role) if device else None
+        return dict((spec or {}).get("configuration") or {})
+
+    def _set_info_row(self, key, visible, text="—"):
+        caption, value = self.info_rows[key]
+        caption.setVisible(visible)
+        value.setVisible(visible)
+        tile = self.range_tiles.get(key)
+        if tile is not None:
+            tile.setVisible(visible)
+        if visible:
+            value.setText(text)
+            if key == "axes":
+                set_chip(value, text, "cyan" if text != "—" else "")
+            if key == "port":
+                wrapped = text
+                for mark in ("/", "_", "-"):
+                    wrapped = wrapped.replace(mark, mark + "\u200b")
+                value.setText(wrapped if text != "—" else text)
+                value.setToolTip(text if text != "—" else "")
+                self.port_copy.setEnabled(text not in ("", "—"))
+
+    def copy_serial_port(self):
+        text = self.info_fields["port"].toolTip().strip() or self.info_fields["port"].text().replace("\u200b", "").strip()
+        if not text or text == "—":
+            return
+        QApplication.clipboard().setText(text)
+        self.port_copy.setText("Copied")
+        self.port_copy.setProperty("copied", True)
+        self.port_copy.style().unpolish(self.port_copy)
+        self.port_copy.style().polish(self.port_copy)
+        QTimer.singleShot(900, self._reset_port_copy)
+
+    def _reset_port_copy(self):
+        self.port_copy.setText("Copy")
+        self.port_copy.setProperty("copied", False)
+        self.port_copy.style().unpolish(self.port_copy)
+        self.port_copy.style().polish(self.port_copy)
 
     def axis(self, axis, value):
         d, b = self.device(), self.backend
@@ -736,7 +889,29 @@ class Tool(DevicePage):
         b, d = self.backend, self.device()
         features = ("electric", "pneumatic", "vacuum", "linear_axis", "rotation_axis")
         value = b.tool_position.get(d.role) if d else None
-        self.info.setText("\n\n".join(f"{CAPTIONS[name]}  ·  {d.capability(name)}" for name in features) if d else "No tool profile")
+        linear = bool(d and b.supports(d.role, "linear_axis"))
+        rotary = bool(d and b.supports(d.role, "rotation_axis"))
+        axes = []
+        if linear:
+            axes.append("Linear")
+        if rotary:
+            axes.append("Rotary")
+        if d and b.supports(d.role, "electric"):
+            axes.append("Electric")
+        if d and b.supports(d.role, "pneumatic"):
+            axes.append("Pneumatic")
+        if d and b.supports(d.role, "vacuum"):
+            axes.append("Vacuum")
+        config = self._tool_config(b, d) if d else {}
+        port = str(config.get("port") or "").strip()
+        self._set_info_row("model", True, model_label(d) if d else "—")
+        self._set_info_row("vendor", True, d.vendor if d else "—")
+        self._set_info_row("axes", True, " + ".join(axes) if axes else "—")
+        self._set_info_row("linear", linear, "0–1000")
+        self._set_info_row("rotary", rotary, "−90°–270°")
+        self._set_info_row("port", True, port or "—")
+        self._set_info_row("device_id", "device_id" in config, str(config.get("device_id", "—")))
+        self._set_info_row("baudrate", "baudrate" in config, str(config.get("baudrate", "—")))
         if value is None or not b.available(d.role):
             self.value.setText("Readback unavailable")
             self.motion.setValue(0)
@@ -744,11 +919,34 @@ class Tool(DevicePage):
             self.value.setText(f"{value:.0%}")
             self.motion.setValue(round(value*100))
         axes = b.tool_axes.get(d.role) if d else None
+        status = getattr(b, "tool_status", {}).get(d.role) if d else None
         dual = bool(d and b.supports(d.role, "linear_axis") and b.supports(d.role, "rotation_axis"))
         self.axis_controls.setVisible(dual)
-        self.axes.setVisible(dual)
-        if dual:
-            self.axes.setText(f"Linear: {axes[0]:.0f} raw    Rotary: {axes[1]:.1f}°" if axes else "Axis feedback unavailable")
+        self.axes.setVisible(False)
+        self.feedback_panel.setVisible(bool(d and b.available(d.role) and (axes or status)))
+        if axes:
+            self.feedback["position"].setText(f"{axes[0]:.0f}")
+            self.feedback["rotation"].setText(f"{axes[1]:.1f}°")
+        else:
+            self.feedback["position"].setText("—")
+            self.feedback["rotation"].setText("—")
+        if status:
+            if status.get("alarm"):
+                text = f"Alarm ({status['alarm']})"
+            elif status.get("ready"):
+                text = "Ready"
+            elif status.get("busy"):
+                text = "Busy"
+            else:
+                text = status.get("note") or "—"
+            self.feedback["status"].setText(text)
+            grip = self._force_speed(status.get("force"), status.get("speed"))
+            rotate = self._force_speed(status.get("rot_force"), status.get("rot_speed"))
+            self.feedback["grip"].setText(grip)
+            self.feedback["rotate"].setText(rotate)
+        else:
+            for key in ("status", "grip", "rotate"):
+                self.feedback[key].setText("—")
         legacy = getattr(b, "legacy", False)
         axis_ready = b.ready("rgi") if legacy else False
         for button in (self.move_line, self.move_rotation, *self.linear_presets, *self.rot_presets):
@@ -757,9 +955,10 @@ class Tool(DevicePage):
         if legacy:
             for button, key in zip(self.maintenance.findChildren(QPushButton), ("tool_init", "tool_clear")):
                 button.setEnabled(b.ready(key))
-        kind = next((name for name in features[:3] if d and b.supports(d.role, name)), "electric" if dual else "")
+        kind = next((name for name in features[:3] if d and b.supports(d.role, name)), "rgi" if dual else "")
         diagram = (1 - axes[0]/1000.) if axes else value
-        self.preview.update_tool(kind, diagram if d and b.available(d.role) else None)
+        rotation = axes[1] if axes and rotary else None
+        self.preview.update_tool(kind, diagram if d and b.available(d.role) else None, rotation)
         vacuum = kind == "vacuum"
         self.open.setText("Vacuum off" if vacuum else "Open")
         self.close_.setText("Vacuum on" if vacuum else "Close")

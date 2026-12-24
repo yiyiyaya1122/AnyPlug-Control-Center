@@ -147,7 +147,7 @@ def test_pulsa_command_uses_cr_driver_and_controller_address():
     assert profile["configuration"]["address"] == "192.168.5.1"
     argv = command("arm_main", profile)
     assert argv[:4] == ("env", "IP_address=192.168.5.1", "DOBOT_TYPE=cr5", "ros2")
-    assert argv[-3:] == ("dobot_bringup_v4", "dobot_bringup_ros2.launch.py", "auto_enable:=false")
+    assert argv[-3:] == ("dobot_bringup", "dobot_bringup_ros2.launch.py", "auto_enable:=false")
     profile = validate("arm_main", "dobot_pulsa7", {"auto_enable": True})
     assert command("arm_main", profile)[-1] == "auto_enable:=true"
     with pytest.raises(ValueError, match="IPv4"):
@@ -323,7 +323,7 @@ def test_pulsa_disable_is_required_only_for_stop_and_shutdown():
 
 def test_pulsa_stop_disables_before_the_driver_exits(monkeypatch, tmp_path):
     rclpy = pytest.importorskip("rclpy")
-    srv = pytest.importorskip("dobot_msgs_v4.srv")
+    srv = pytest.importorskip("anyplug_interfaces.srv")
     from rclpy.context import Context
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.parameter import Parameter

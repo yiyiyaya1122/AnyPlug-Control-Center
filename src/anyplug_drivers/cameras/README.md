@@ -29,7 +29,7 @@ camera_drivers/
 
 ### SDK 与编译
 
-Berxel SDK 已 vendored 到 `berxel_camera/thirdParty/berxel_sdk/`（组织方式参考 `arm/flexiv/flexiv_ros2_driver/thirdParty/`）。`CMakeLists.txt` 会从该目录链接 SDK，并在 `colcon build` 时将库、头文件及 `samples/bin/` 工具安装到工作区 `install/`。
+Berxel SDK 已 vendored 到 `berxel_camera/thirdParty/berxel_sdk/`（组织方式参考 `arms/flexiv/thirdParty/`）。`CMakeLists.txt` 会从该目录链接 SDK，并在 `colcon build` 时将库、头文件及 `samples/bin/` 工具安装到工作区 `install/`。
 
 ```bash
 cd ~/projects/anyplug

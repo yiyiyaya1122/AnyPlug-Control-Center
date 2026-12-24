@@ -16,7 +16,7 @@ from .theme import QSS, icon
 from .widgets import column, label, row, set_chip, status_tone
 
 VERSION = "0.1.0"
-PAGES = ("Overview", "Robot", "End effector", "Cameras", "Force / Torque", "Conveyor",
+PAGES = ("Overview", "Robot", "End Effector", "Cameras", "Force / Torque", "Conveyor",
          "Tasks", "Calibration", "Diagnostics", "Settings")
 
 
@@ -36,7 +36,7 @@ class MainWindow(QMainWindow):
         self.pages = {
             "Overview": Overview(backend, models, self.navigate, self.toggle_fullscreen),
             "Robot": Robot(backend, models),
-            "End effector": Tool(backend),
+            "End Effector": Tool(backend),
             "Cameras": Cameras(backend),
             "Force / Torque": Force(backend),
             "Conveyor": Conveyor(backend, models),
