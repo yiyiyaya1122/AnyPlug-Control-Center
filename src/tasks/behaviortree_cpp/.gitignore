@@ -9,6 +9,7 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 *.cmake
+!cmake/*.cmake
 
 # 编译生成的二进制和库
 *.o
