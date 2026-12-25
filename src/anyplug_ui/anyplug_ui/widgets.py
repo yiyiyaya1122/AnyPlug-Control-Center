@@ -5,7 +5,8 @@ from PyQt5.QtCore import QPointF, QRectF, QSize, Qt
 from PyQt5.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHeaderView, QHBoxLayout, QLabel,
-    QLineEdit, QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QTreeView, QVBoxLayout, QWidget,
+    QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QTreeView, QVBoxLayout,
+    QWidget,
 )
 
 AXES = ("Fx", "Fy", "Fz", "Mx", "My", "Mz")
@@ -80,9 +81,9 @@ def overlay_toggle(title, name, on_color, checked=True):
     """Segmented overlay switch, matching the station monitor toggles."""
     button = QPushButton(title, objectName=name, checkable=True, checked=checked)
     button.setCursor(Qt.PointingHandCursor)
-    button.setIconSize(QSize(7, 7))
-    button.setFixedHeight(26)
-    button.setMinimumWidth(76)
+    button.setIconSize(QSize(8, 8))
+    button.setFixedHeight(30)
+    button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
 
     def sync(*_):
         button.setIcon(dot_icon(on_color if button.isChecked() and button.isEnabled() else "#8b9bb4"))

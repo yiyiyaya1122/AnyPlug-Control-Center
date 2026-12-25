@@ -1006,9 +1006,10 @@ class Cameras(DevicePage):
         divider = QFrame(objectName="overlayDivider")
         divider.setFixedWidth(1)
         toggle_row = row(self.center, divider, self.probe, spacing=0)
-        toggle_row.setContentsMargins(2, 2, 2, 2)
+        toggle_row.setContentsMargins(1, 1, 1, 1)
         toggles.setLayout(toggle_row)
         toggles.setFixedHeight(32)
+        toggles.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         tools = row(toggles, self.overlay, spacing=10)
         self.put(split(Qt.Horizontal, panel("Camera View", wrap(column(self.tabs, self.preview)), tools),
                        panel("Stream Properties", self._properties_panel()), sizes=[680, 380]))
@@ -1324,7 +1325,7 @@ class Tasks(Page):
 
 class Calibration(Page):
     def __init__(self, backend):
-        super().__init__(backend, "Calibration", "Calibrate a wrist-mounted or fixed ROS camera")
+        super().__init__(backend, "Calibration", "Hand-eye calibration for the workcell arm and cameras")
         self.handeye = None
         if getattr(backend, "legacy", False):
             from .handeye import HandEyePanel

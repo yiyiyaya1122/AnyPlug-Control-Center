@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import signal
 from threading import Lock, Thread
 from time import monotonic, sleep
 
@@ -16,6 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from .calibration_geometry import CircleGrid, solve
 from .calibration_ros import CalibrationROS, FLEXIV, PULSA
+from .calibration_sequence import SAMPLING_MODES, SequenceController, SequenceUnavailable
 
 
 def bgr_frame(msg):
@@ -54,6 +56,17 @@ class CalibrationSession:
         self.reference = None
         self.command = Lock()
         self.detection_preview = None
+        self.sequence_worker = None
+        self.sequence = SequenceController(
+            getattr(args, "sampling_mode", "manual"), self.mode,
+            {key: value for key, value in dict(
+                motion_speed=getattr(args, "motion_speed", 10),
+                pose_count=getattr(args, "pose_count", 18),
+                translation_span_mm=getattr(args, "translation_span_mm", None),
+                rotation_span_deg=getattr(args, "rotation_span_deg", None),
+                confirm_each_step=getattr(args, "confirm_each_step", None),
+            ).items() if value is not None},
+        )
 
     def _frame(self, after=None):
         msg, K, D = self.ros.camera(after)
@@ -134,7 +147,7 @@ class CalibrationSession:
             camera_info_topic=self.ros.info_topic, color_rectified=self.ros.rectified,
             grid_type="asymmetric" if self.grid.asymmetric else "symmetric",
             pattern_cols=self.grid.cols, pattern_rows=self.grid.rows,
-            circle_spacing_m=self.grid.spacing_m,
+            circle_spacing_m=self.grid.spacing_m, sampling_mode=self.sequence.sampling_mode,
         )
 
     def save(self):
@@ -170,6 +183,9 @@ class CalibrationSession:
         except ValueError as error:
             camera_ok, camera = False, str(error)
         robot_ok, robot = self.ros.robot_status()
+        motion_ready, motion = (False, "")
+        if hasattr(self.ros, "motion_status"):
+            motion_ready, motion = self.ros.motion_status()
         result, matrix = "No calibration result", ""
         if self.result:
             name = self.result["recommended_method"]
@@ -180,18 +196,182 @@ class CalibrationSession:
                       f"{quality['rotation_error_deg']['mean']:.2f}°")
             matrix = np.array2string(np.asarray(method[key]), precision=7)
         samples = list(self.samples)
+        sequence = self.sequence.status()
+        capture_status = "Hold the arm stationary and capture" if camera_ok and robot_ok else "Waiting for inputs"
+        if sequence["sampling_mode"] != "manual":
+            capture_status = f"Sequence · {sequence['sequence_state_label'] or 'Idle'}"
         return dict(
+            calibration_mode=self.mode,
             calibration_mode_label="Eye in hand" if self.mode == "eye-in-hand" else "Eye to hand",
             camera=camera, camera_ok=camera_ok, robot=robot, robot_ok=robot_ok,
+            motion_ready=motion_ready, motion=motion,
             arm_model=self.ros.arm_model, capture_ready=camera_ok and robot_ok,
-            capture_status="Hold the arm stationary and capture" if camera_ok and robot_ok else "Waiting for inputs",
+            capture_status=capture_status,
             message=self.message, pattern=self.pattern, sample_count=len(samples), min_samples=self.min_samples,
             save_path=str(self.directory), result=result, result_matrix=matrix,
             samples=[dict(id=s["sample_id"], pattern=f"{s['reprojection_rms_px']:.2f} px",
                           z=f"{s['T_camera_target'][2][3]:.3f} m",
-                          robot_position=", ".join(f"{row[3]:.3f}" for row in s["T_base_tcp"][:3]))
+                          robot_position=", ".join(f"{row[3]:.3f}" for row in s["T_base_tcp"][:3]),
+                          state=s.get("state", "captured"))
                      for s in samples],
+            **sequence,
         )
+
+    def _sequence_action(self, name, payload=None):
+        if payload:
+            self.sequence.apply_payload(payload)
+        action = {
+            "record_seed": self.record_seed,
+            "generate_poses": self.generate_poses,
+            "start_sequence": self.start_sequence,
+            "confirm_pose": self.confirm_pose,
+            "pause_sequence": self.pause_sequence,
+            "skip_pose": self.skip_pose,
+        }[name]
+        return action()
+
+    def record_seed(self):
+        pose = self.ros.robot()
+        detected = ""
+        try:
+            detected = self.detect()
+        except (ValueError, cv2.error):
+            detected = "Board not detected at the seed pose"
+        message = self.sequence.record_seed(pose.matrix)
+        return f"{message} · {detected}"
+
+    def generate_poses(self):
+        return self.sequence.generate_poses()
+
+    def start_sequence(self):
+        if hasattr(self.ros, "prepare_motion"):
+            self.ros.prepare_motion()
+        message = self.sequence.start()
+        self._ensure_sequence_worker()
+        return message
+
+    def confirm_pose(self):
+        message = self.sequence.confirm()
+        self._ensure_sequence_worker()
+        return message
+
+    def pause_sequence(self):
+        message = self.sequence.pause()
+        if hasattr(self.ros, "stop_motion"):
+            self.ros.stop_motion()
+        return message
+
+    def skip_pose(self):
+        message = self.sequence.skip()
+        if self.sequence.skip_requested() and hasattr(self.ros, "stop_motion"):
+            self.ros.stop_motion()
+        if self.sequence.status()["sequence_state"] != "paused":
+            self._ensure_sequence_worker()
+        return message
+
+    def abort(self):
+        if self.sequence.sampling_mode != "manual" and self.sequence.active():
+            try:
+                self.sequence.pause()
+            except ValueError:
+                pass
+        if hasattr(self.ros, "stop_motion"):
+            self.ros.stop_motion()
+        worker = self.sequence_worker
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=2.0)
+
+    def _ensure_sequence_worker(self):
+        worker = self.sequence_worker
+        if worker is not None and worker.is_alive():
+            return
+        self.sequence_worker = Thread(target=self._run_sequence, daemon=True)
+        self.sequence_worker.start()
+
+    def _interrupted(self):
+        return self.sequence.pause_requested() or self.sequence.skip_requested()
+
+    def _run_sequence(self):
+        consecutive_misses = 0
+        try:
+            while True:
+                if self.sequence.pause_requested():
+                    self.sequence.finish("paused", "Sequence paused.")
+                    return
+                pose = self.sequence.current_pose()
+                if pose is None:
+                    captured = self.sequence.status()["captured_pose_count"]
+                    self.sequence.finish("completed", f"Sequence complete · {captured} captured poses.")
+                    return
+                if pose.get("state") == "captured":
+                    if self.sequence.advance():
+                        captured = self.sequence.status()["captured_pose_count"]
+                        self.sequence.finish("completed", f"Sequence complete · {captured} captured poses.")
+                        return
+                    continue
+                if self.sequence.needs_confirm() and self.sequence.status()["sequence_state"] != "moving":
+                    self.sequence.finish("waiting_confirm",
+                                         f"Waiting to confirm pose {self.sequence.pose_index + 1} of "
+                                         f"{len(self.sequence.poses)}.")
+                    while not self.sequence.wait_for_confirm(0.1):
+                        if self.sequence.pause_requested():
+                            self.sequence.finish("paused", "Sequence paused.")
+                            return
+                    if self.sequence.pause_requested():
+                        self.sequence.finish("paused", "Sequence paused.")
+                        return
+                    if self.sequence.skip_requested():
+                        self.sequence.mark("skipped", "Skipped by operator")
+                        if self.sequence.advance():
+                            captured = self.sequence.status()["captured_pose_count"]
+                            self.sequence.finish("completed", f"Sequence complete · {captured} captured poses.")
+                            return
+                        continue
+                try:
+                    self.sequence.mark("moving")
+                    if hasattr(self.ros, "move_to"):
+                        self.ros.move_to(pose["matrix"], self.sequence.options.motion_speed, self._interrupted)
+                    if self.sequence.pause_requested():
+                        self.sequence.finish("paused", "Sequence paused.")
+                        return
+                    if self.sequence.skip_requested():
+                        raise ValueError("Skipped by operator")
+                    self.sequence.mark("settling")
+                    sleep(0.2)
+                    self.sequence.mark("detecting")
+                    captured = self.capture()
+                    consecutive_misses = 0
+                    self.sequence.mark("captured", captured)
+                    self.message = captured
+                except (ValueError, OSError, RuntimeError, cv2.error) as error:
+                    reason = str(error)
+                    if self.sequence.pause_requested():
+                        if hasattr(self.ros, "stop_motion"):
+                            self.ros.stop_motion()
+                        self.sequence.finish("paused", "Sequence paused.")
+                        return
+                    skipped = self.sequence.skip_requested() or reason in ("Skipped by operator", "Motion stopped")
+                    self.sequence.mark("skipped", "Skipped by operator" if skipped else reason)
+                    self.message = f"Skipped pose {self.sequence.pose_index + 1}: {reason}"
+                    if not skipped:
+                        consecutive_misses += 1
+                        if consecutive_misses >= 3:
+                            if hasattr(self.ros, "stop_motion"):
+                                self.ros.stop_motion()
+                            self.sequence.finish(
+                                "paused",
+                                "Sequence paused after three failed poses. Check board visibility, then resume.")
+                            return
+                    else:
+                        consecutive_misses = 0
+                if self.sequence.advance():
+                    captured = self.sequence.status()["captured_pose_count"]
+                    self.sequence.finish("completed", f"Sequence complete · {captured} captured poses.")
+                    return
+        except Exception as error:
+            if hasattr(self.ros, "stop_motion"):
+                self.ros.stop_motion()
+            self.sequence.finish("paused", f"Sequence paused: {error}")
 
     def jpeg(self):
         detection = self.detection_preview
@@ -243,26 +423,52 @@ class SessionHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def read_payload(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > 1_000_000:
+            raise ValueError("Calibration request is too large")
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Calibration request must be a JSON object")
+        return data
+
     def do_POST(self):
         session = self.server.session
         action = {
             "/api/detect": session.detect, "/api/capture": session.capture, "/api/calibrate": session.calibrate,
             "/api/delete_last": session.delete_last, "/api/save": session.save,
         }.get(self.path)
-        if action is None:
+        sequence_action = {
+            "/api/record_seed": "record_seed", "/api/generate_poses": "generate_poses",
+            "/api/start_sequence": "start_sequence", "/api/confirm_pose": "confirm_pose",
+            "/api/pause_sequence": "pause_sequence", "/api/skip_pose": "skip_pose",
+        }.get(self.path)
+        if action is None and sequence_action is None:
             self.send_error(404)
             return
-        if not session.command.acquire(blocking=False):
+        interrupt = sequence_action in ("pause_sequence", "skip_pose", "confirm_pose")
+        if session.sequence.active() and not interrupt:
+            self.send_json({"ok": False, "message": "Pause the sequence before using other calibration actions."})
+            return
+        if not interrupt and not session.command.acquire(blocking=False):
             self.send_json({"ok": False, "message": "A calibration action is already running."})
             return
         try:
-            session.message = action()
+            payload = self.read_payload()
+            session.message = (session._sequence_action(sequence_action, payload) if sequence_action
+                               else action())
             self.send_json({"ok": True, "message": session.message})
-        except (ValueError, OSError, RuntimeError, cv2.error) as error:
+        except (ValueError, OSError, RuntimeError, cv2.error, SequenceUnavailable, json.JSONDecodeError) as error:
             session.message = str(error)
             self.send_json({"ok": False, "message": session.message})
         finally:
-            session.command.release()
+            if not interrupt:
+                session.command.release()
 
 
 def parse_args(argv=None):
@@ -270,8 +476,14 @@ def parse_args(argv=None):
     parser.add_argument("--arm-model", required=True, choices=[FLEXIV, PULSA])
     parser.add_argument("--port", type=int, default=8050)
     parser.add_argument("--calibration-mode", choices=["eye-in-hand", "eye-to-hand"], default="eye-in-hand")
-    parser.add_argument("--color-topic", default="/cam0/color/image_rect_raw")
-    parser.add_argument("--camera-info-topic", default="/cam0/color/camera_info")
+    parser.add_argument("--sampling-mode", choices=list(SAMPLING_MODES), default="manual")
+    parser.add_argument("--motion-speed", type=int, default=10)
+    parser.add_argument("--pose-count", type=int, default=18)
+    parser.add_argument("--translation-span-mm", type=float, default=None)
+    parser.add_argument("--rotation-span-deg", type=float, default=None)
+    parser.add_argument("--confirm-each-step", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--color-topic", default="/cam_0/color/image_rect_raw")
+    parser.add_argument("--camera-info-topic", default="/cam_0/color/camera_info")
     parser.add_argument("--image-rectified", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--grid-type", choices=["asymmetric", "symmetric"], default="asymmetric")
     parser.add_argument("--pattern-cols", type=int, default=CircleGrid.cols)
@@ -284,6 +496,11 @@ def parse_args(argv=None):
     if (args.min_samples < 3 or min(args.pattern_cols, args.pattern_rows) < 2
             or not np.isfinite(args.circle_spacing) or args.circle_spacing <= 0):
         parser.error("Use at least three samples and a grid with positive dimensions and spacing")
+    if not 1 <= args.motion_speed <= 100 or args.pose_count < 15:
+        parser.error("Use motion speed 1–100 and at least 15 planned poses")
+    for value in (args.translation_span_mm, args.rotation_span_deg):
+        if value is not None and (not np.isfinite(value) or value <= 0):
+            parser.error("Translation and rotation spans must be positive")
     args.results_dir = args.results_dir.expanduser()
     return args
 
@@ -304,12 +521,23 @@ def main():
         server.session = CalibrationSession(node, args)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
+
+        def request_stop(_signum=None, _frame=None):
+            if server.session is not None:
+                server.session.abort()
+            if rclpy.ok():
+                rclpy.shutdown()
+
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
         print(f"Calibration ready on 127.0.0.1:{args.port} · {args.arm_model} · {server.session.directory}", flush=True)
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         if server is not None:
+            if getattr(server, "session", None) is not None:
+                server.session.abort()
             if worker is not None:
                 server.shutdown()
             server.server_close()

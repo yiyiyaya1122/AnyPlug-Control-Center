@@ -1,8 +1,8 @@
-"""Read-only camera and arm inputs for a hand–eye calibration session."""
+"""Camera and arm inputs, plus guarded pose motion for hand–eye sampling."""
 from dataclasses import dataclass
 import json
 from threading import Condition, Event
-from time import monotonic
+from time import monotonic, sleep
 
 import numpy as np
 from rclpy.node import Node
@@ -12,15 +12,27 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
 from .calibration_geometry import dobot_pose, transform
+from .calibration_sequence import dobot_pose_mm_deg, flexiv_pose_xyzw, pose_error
 from .legacy import PULSA_POSE_SERVICE, parse_pulsa_pose, pose_values, pulsa_pose
 
 
 FLEXIV = "flexiv_rizon4"
 PULSA = "dobot_pulsa7"
 FLEXIV_TOPIC = "/robot/feedback_arm_tcp"
+FLEXIV_MODE_TOPIC = "/robot/status_mode"
+FLEXIV_CABINET_TOPIC = "/cabinet/io_stat"
 PULSA_TOPIC = "/dobot_bringup_ros2/msg/FeedInfo"
+PULSA_MOVE = "/dobot_bringup_ros2/srv/MovL"
+PULSA_STOP = "/dobot_bringup_ros2/srv/Stop"
+FLEXIV_POSE_SERVICES = ("/arm_control_service/arm_to_pose", "/task_handle_node/arm_to_pose")
+FLEXIV_MODE_SERVICES = ("/arm_control_service/arm_switch_model", "/task_handle_node/arm_switch_model")
+FLEXIV_STOP_SERVICES = ("/arm/stop_robot", "/stop_robot")
 MAX_FEEDBACK_AGE = 0.6
 MAX_IMAGE_AGE = 0.6
+ARRIVAL_TRANSLATION_M = 0.0015
+ARRIVAL_ROTATION_RAD = np.deg2rad(0.6)
+SETTLE_SECONDS = 0.45
+MOVE_TIMEOUT = 30.0
 SENSOR_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
 
 
@@ -85,21 +97,35 @@ class CalibrationROS(Node):
         self.pose = None
         self.feed = None
         self.pose_type = self.pose_client = None
+        self.move_type = self.move_client = None
+        self.stop_type = self.stop_client = None
+        self.mode_type = self.mode_client = None
+        self.flexiv_mode = ""
+        self.flexiv_cabinet = None
         self.robot_input_error = ""
+        self.motion_error = ""
         self.create_subscription(Image, color_topic, self._rgb, SENSOR_QOS)
         self.create_subscription(CameraInfo, info_topic, self._camera_info, SENSOR_QOS)
         if arm_model == FLEXIV:
-            from anyplug_interfaces.msg import FlexivTcpState
+            from anyplug_interfaces.msg import FlexivState, FlexivTcpState
             self.create_subscription(FlexivTcpState, FLEXIV_TOPIC, self._flexiv, SENSOR_QOS)
+            self.create_subscription(String, FLEXIV_MODE_TOPIC, self._flexiv_mode, SENSOR_QOS)
+            self.create_subscription(FlexivState, FLEXIV_CABINET_TOPIC, self._flexiv_cabinet, SENSOR_QOS)
+            self._prepare_flexiv_motion()
         else:
             self.create_subscription(String, PULSA_TOPIC, self._pulsa, SENSOR_QOS)
             try:
-                from anyplug_interfaces.srv import GetPose
+                from anyplug_interfaces.srv import GetPose, MovL, Stop
             except ImportError:
                 self.robot_input_error = "Rebuild anyplug_interfaces for Dobot GetPose support."
+                self.motion_error = "Rebuild anyplug_interfaces for Dobot MovL and Stop support."
             else:
                 self.pose_type = GetPose
                 self.pose_client = self.create_client(GetPose, PULSA_POSE_SERVICE[0])
+                self.move_type = MovL
+                self.move_client = self.create_client(MovL, PULSA_MOVE)
+                self.stop_type = Stop
+                self.stop_client = self.create_client(Stop, PULSA_STOP)
 
     def _rgb(self, msg):
         with self.ready:
@@ -134,6 +160,42 @@ class CalibrationROS(Node):
                 return
             self.feed = candidate
             self.ready.notify_all()
+
+    def _flexiv_mode(self, msg):
+        with self.ready:
+            self.flexiv_mode = (msg.data or "").strip()
+            self.ready.notify_all()
+
+    def _flexiv_cabinet(self, msg):
+        with self.ready:
+            self.flexiv_cabinet = (monotonic(), bool(msg.is_estop), bool(msg.is_enable))
+            self.ready.notify_all()
+
+    def _prepare_flexiv_motion(self):
+        try:
+            from plug_interface.srv import ArmSwitchModel, ArmToPose
+            from anyplug_interfaces.srv import StopRobot
+        except ImportError:
+            self.motion_error = "Load the ROS workspace with Flexiv ArmToPose and StopRobot support."
+            return
+        pose_path = self._first_service(FLEXIV_POSE_SERVICES, "plug_interface/srv/ArmToPose")
+        mode_path = self._first_service(FLEXIV_MODE_SERVICES, "plug_interface/srv/ArmSwitchModel")
+        stop_path = self._first_service(FLEXIV_STOP_SERVICES, "anyplug_interfaces/srv/StopRobot")
+        if pose_path is None:
+            self.motion_error = "Waiting for Flexiv arm_to_pose."
+        self.move_type = ArmToPose
+        self.move_client = self.create_client(ArmToPose, pose_path or FLEXIV_POSE_SERVICES[0])
+        self.mode_type = ArmSwitchModel
+        self.mode_client = self.create_client(ArmSwitchModel, mode_path or FLEXIV_MODE_SERVICES[0])
+        self.stop_type = StopRobot
+        self.stop_client = self.create_client(StopRobot, stop_path or FLEXIV_STOP_SERVICES[0])
+
+    def _first_service(self, paths, type_name):
+        available = dict(self.get_service_names_and_types())
+        for path in paths:
+            if type_name in available.get(path, ()):
+                return path
+        return None
 
     def camera(self, after=None):
         def exposure(msg):
@@ -218,3 +280,152 @@ class CalibrationROS(Node):
         if cartesian is None:
             raise ValueError("Pulsa7 GetPose rejected User 0 / Tool 0 or returned an invalid pose")
         return RobotPose(dobot_pose(cartesian), monotonic(), PULSA_POSE_SERVICE[0], "dobot_user0")
+
+    def _call(self, client, request, timeout, missing):
+        if client is None or not client.service_is_ready():
+            raise ValueError(missing)
+        future = client.call_async(request)
+        complete = Event()
+        future.add_done_callback(lambda _: complete.set())
+        if not complete.wait(timeout):
+            client.remove_pending_request(future)
+            raise ValueError(missing.replace("Waiting for", "Timed out waiting for"))
+        return future.result()
+
+    def motion_status(self):
+        if self.motion_error and self.move_client is None:
+            return False, self.motion_error
+        if self.arm_model == FLEXIV:
+            ok, reason = self.robot_status()
+            if not ok:
+                return False, reason
+            with self.ready:
+                cabinet, mode = self.flexiv_cabinet, self.flexiv_mode
+            if cabinet is None or monotonic() - cabinet[0] > 3.5:
+                return False, "Waiting for Flexiv cabinet safety feedback"
+            if cabinet[1]:
+                return False, "Hardware E-stop active. Check the physical safety circuit."
+            if not cabinet[2]:
+                return False, "Flexiv is disabled. Use Enable robot."
+            if mode.lower() in ("estop", "stopped"):
+                return False, f"Flexiv is {mode}."
+            if self.move_client is None or not self.move_client.service_is_ready():
+                pose_path = self._first_service(FLEXIV_POSE_SERVICES, "plug_interface/srv/ArmToPose")
+                if pose_path and self.move_type is not None:
+                    self.move_client = self.create_client(self.move_type, pose_path)
+                if self.move_client is None or not self.move_client.service_is_ready():
+                    return False, self.motion_error or "Waiting for Flexiv arm_to_pose."
+            return True, "Flexiv ready for pose motion"
+        with self.ready:
+            feed = self.feed
+        if feed is None or monotonic() - feed.received > MAX_FEEDBACK_AGE:
+            return False, f"Waiting for fresh Pulsa7 feedback on {PULSA_TOPIC}"
+        if feed.mode == 9:
+            return False, "Pulsa7 reports an alarm. Resolve its cause, then use Clear alarm."
+        if feed.mode == 6:
+            return False, "Pulsa7 is in free drag. Stop drag before automatic sampling."
+        if feed.mode == 4:
+            return False, "Pulsa7 is disabled. Use Enable robot."
+        if feed.mode == 11:
+            return False, "Pulsa7 reports a collision. Check the arm before continuing."
+        if feed.mode not in (5, 7):
+            return False, f"Pulsa7 robot mode {feed.mode}: wait for enabled idle"
+        if self.move_client is None or not self.move_client.service_is_ready():
+            return False, self.motion_error or f"Waiting for {PULSA_MOVE}"
+        return True, "Pulsa7 ready for MovL · User 0 / Tool 0"
+
+    def prepare_motion(self):
+        ok, reason = self.motion_status()
+        if not ok:
+            raise ValueError(reason)
+        if self.arm_model != FLEXIV:
+            return
+        with self.ready:
+            mode = self.flexiv_mode.lower()
+        if mode == "cartesian_tracking":
+            return
+        if self.mode_client is None:
+            raise ValueError("Flexiv pose mode switch is unavailable")
+        reply = self._call(self.mode_client, self.mode_type.Request(model="pose"), 15.0,
+                           "Waiting for Flexiv arm_switch_model")
+        if not reply.success:
+            raise ValueError(reply.message or "Could not switch Flexiv to pose mode")
+
+    def stop_motion(self):
+        if self.stop_client is None:
+            return
+        try:
+            if self.arm_model == PULSA:
+                self._call(self.stop_client, self.stop_type.Request(), 3.0, f"Waiting for {PULSA_STOP}")
+            else:
+                self._call(self.stop_client, self.stop_type.Request(), 3.0, "Waiting for Flexiv stop_robot")
+        except ValueError:
+            return
+
+    def current_pose(self):
+        if self.arm_model == PULSA:
+            with self.ready:
+                feed = self.feed
+            if feed is not None and feed.pose is not None and monotonic() - feed.pose.received <= MAX_FEEDBACK_AGE:
+                return feed.pose
+        return self.robot()
+
+    def move_to(self, matrix, speed, interrupted=None):
+        self.prepare_motion()
+        target = np.asarray(matrix, dtype=float)
+        current = self.current_pose()
+        translation, angle = pose_error(current.matrix, target)
+        if translation <= ARRIVAL_TRANSLATION_M and angle <= ARRIVAL_ROTATION_RAD:
+            return
+        if self.arm_model == PULSA:
+            request = self.move_type.Request()
+            request.mode = False
+            request.a, request.b, request.c, request.d, request.e, request.f = dobot_pose_mm_deg(target)
+            request.param_value = ["user=0", "tool=0", f"v={int(speed)}"]
+            reply = self._call(self.move_client, request, 8.0, f"Waiting for {PULSA_MOVE}")
+            if getattr(reply, "res", 1) != 0:
+                raise ValueError(f"Pulsa7 MovL rejected the planned pose (code {reply.res})")
+        else:
+            request = self.move_type.Request()
+            x, y, z, qx, qy, qz, qw = flexiv_pose_xyzw(target)
+            request.target_pose.position.x = x
+            request.target_pose.position.y = y
+            request.target_pose.position.z = z
+            request.target_pose.orientation.x = qx
+            request.target_pose.orientation.y = qy
+            request.target_pose.orientation.z = qz
+            request.target_pose.orientation.w = qw
+            reply = self._call(self.move_client, request, MOVE_TIMEOUT, "Waiting for Flexiv arm_to_pose")
+            if not reply.success:
+                raise ValueError(reply.message or "Flexiv did not reach the planned pose")
+        self._wait_until_arrived(target, interrupted)
+
+    def _wait_until_arrived(self, target, interrupted=None):
+        deadline = monotonic() + MOVE_TIMEOUT
+        while monotonic() < deadline:
+            if interrupted is not None and interrupted():
+                self.stop_motion()
+                raise ValueError("Motion stopped")
+            if self.arm_model == PULSA:
+                with self.ready:
+                    feed = self.feed
+                if feed is None or monotonic() - feed.received > MAX_FEEDBACK_AGE:
+                    sleep(0.05)
+                    continue
+                if feed.mode in (9, 11):
+                    raise ValueError(f"Pulsa7 robot mode {feed.mode} during motion")
+                if feed.mode != 5:
+                    sleep(0.05)
+                    continue
+            try:
+                pose = self.current_pose()
+            except ValueError:
+                sleep(0.05)
+                continue
+            translation, angle = pose_error(pose.matrix, target)
+            if translation <= ARRIVAL_TRANSLATION_M and angle <= ARRIVAL_ROTATION_RAD:
+                sleep(SETTLE_SECONDS)
+                return
+            sleep(0.05)
+        self.stop_motion()
+        raise ValueError("The arm did not reach the planned pose in time")
