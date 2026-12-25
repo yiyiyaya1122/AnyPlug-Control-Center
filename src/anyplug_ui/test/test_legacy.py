@@ -16,7 +16,8 @@ from math import radians
 
 from anyplug_ui.legacy import (
     LegacyBackend, allowed, axis_target, base_step, camera_roles, camera_topics, command_payload, discover_services,
-    dobot_offsets, joint_targets_deg, pose_targets_mm_deg, pulsa_global_speed_percent, pulsa_joint_deltas,
+    dobot_offsets, joint_targets_deg, pose_targets_mm_deg, pulsa_enabled_for_motion, pulsa_global_speed_percent,
+    pulsa_joint_deltas,
 )
 from anyplug_ui.pages import LegacyArmPanel
 from anyplug_ui.widgets import (
@@ -239,6 +240,56 @@ def test_pending_flexiv_command_keeps_other_buttons_ready(monkeypatch):
         assert panel.buttons["mode"].isEnabled()
         assert panel.buttons["zero"].isEnabled()
         assert panel.nudges[("x", 1)].isEnabled()
+        panel.close()
+    finally:
+        backend.close()
+        app.processEvents()
+
+
+def test_pulsa_running_mode_keeps_motion_enabled():
+    assert pulsa_enabled_for_motion(True, True, 5)
+    assert pulsa_enabled_for_motion(True, False, 5)
+    assert pulsa_enabled_for_motion(True, False, 7)
+    assert pulsa_enabled_for_motion(True, False, 8)
+    assert not pulsa_enabled_for_motion(True, False, 4)
+    assert not pulsa_enabled_for_motion(True, False, 6)
+    assert not pulsa_enabled_for_motion(True, False, 9)
+    assert not pulsa_enabled_for_motion(False, True, 5)
+
+
+def test_pending_pulsa_step_keeps_other_buttons_ready(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(LegacyBackend, "spin", lambda self: None)
+    backend = LegacyBackend(controls=True)
+    try:
+        now = monotonic()
+        backend.managed = False
+        backend.task_status = "idle"
+        backend.site_profiles = {"arm_main": {"model": "dobot_pulsa7"}}
+        backend.endpoints = {"delta", "stop", "pulsa_movl", "pulsa_joints", "pulsa_disable",
+                             "pulsa_drag", "pulsa_global_speed"}
+        backend.readbacks = {
+            "cabinet": (now, (False, True)),
+            "joint": (now, ((0,) * 6, (), ())),
+            "tcp": (now, (0,) * 3),
+            "dobot_dashboard": (now, True),
+            "dobot_mode": (now, 7),
+        }
+        backend.pending = True
+        assert backend.ready("delta")
+        assert backend.ready("pulsa_movl")
+        assert backend.ready("pulsa_joints")
+        assert backend.ready("pulsa_disable")
+        assert backend.ready("pulsa_global_speed")
+        assert not backend.ready("pulsa_drag")
+        panel = LegacyArmPanel(backend)
+        panel.refresh()
+        assert panel.nudges[("x", 1)].isEnabled()
+        assert panel.nudges[("y", -1)].isEnabled()
+        assert panel.buttons["pulsa_movl"].isEnabled()
+        assert panel.buttons["pulsa_joints"].isEnabled()
+        assert panel.buttons["pulsa_disable"].isEnabled()
+        assert not panel.buttons["pulsa_drag"].isEnabled()
         panel.close()
     finally:
         backend.close()
@@ -544,6 +595,89 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         assert backend.arm_readback("arm_main").wrench_source == "Joint-current estimate"
         wrench_feed = {}
         wait(lambda: not backend.arm_readback("arm_main").wrench)
+    finally:
+        backend.close()
+        executor.shutdown()
+        node.destroy_node()
+        context.try_shutdown()
+        app.processEvents()
+
+
+def test_pulsa_running_feedback_keeps_base_steps_ready(monkeypatch):
+    rclpy = pytest.importorskip("rclpy")
+    msgs = pytest.importorskip("anyplug_interfaces.msg")
+    srv = pytest.importorskip("anyplug_interfaces.srv")
+    from rclpy.context import Context
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.qos import DurabilityPolicy, QoSProfile
+    from sensor_msgs.msg import JointState
+    from std_msgs.msg import String
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setenv("ROS_DOMAIN_ID", str(160 + os.getpid() % 28))
+    monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    context = Context()
+    rclpy.init(context=context)
+    node = rclpy.create_node("anyplug_fake_pulsa_run", context=context)
+    executor = SingleThreadedExecutor(context=context)
+    executor.add_node(node)
+    mode = 5
+    prefix = "/dobot_bringup_ros2"
+    feed = node.create_publisher(String, prefix + "/msg/FeedInfo", 1)
+    status = node.create_publisher(msgs.RobotStatus, "/dobot_msgs/msg/RobotStatus", 1)
+    joints = node.create_publisher(JointState, "/joint_states_robot", 1)
+    tcp = node.create_publisher(msgs.ToolVectorActual, "/dobot_msgs/msg/ToolVectorActual", 1)
+    manager = node.create_publisher(String, "/anyplug/device_manager/status",
+                                    QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+    snapshot = {"devices": [{"id": "arm_main", "kind": "arm", "state": "Ready",
+                              "active": {"model": "dobot_pulsa7"}}]}
+
+    def accept(_request, response):
+        response.res = 0
+        return response
+
+    node.create_service(srv.RelMovLUser, prefix + "/srv/RelMovLUser", accept)
+    node.create_service(srv.MovL, prefix + "/srv/MovL", accept)
+    node.create_service(srv.RelJointMovJ, prefix + "/srv/RelJointMovJ", accept)
+    node.create_service(srv.Stop, prefix + "/srv/Stop", accept)
+    node.create_service(srv.DisableRobot, prefix + "/srv/DisableRobot", accept)
+    node.create_service(srv.StartDrag, prefix + "/srv/StartDrag", accept)
+    backend = LegacyBackend(controls=True, managed=True)
+
+    def wait(predicate):
+        end = monotonic() + 10.
+        while monotonic() < end and not predicate():
+            manager.publish(String(data=json.dumps(snapshot)))
+            feed.publish(String(data=json.dumps({"robot_mode": mode, "speed_scaling": 20})))
+            status.publish(msgs.RobotStatus(is_connected=True, is_enable=mode == 5))
+            joints.publish(JointState(position=[.1] * 6))
+            tcp.publish(msgs.ToolVectorActual(x=400., y=-35., z=285., rx=10., ry=20., rz=30.))
+            executor.spin_once(timeout_sec=.012)
+            QTest.qWait(20)
+        assert predicate(), list(backend.events)
+
+    try:
+        wait(lambda: backend.ready("delta") and backend.ready("pulsa_movl") and backend.ready("pulsa_joints")
+             and backend.ready("pulsa_disable") and backend.ready("pulsa_drag"))
+        panel = LegacyArmPanel(backend)
+        panel.refresh()
+        assert panel.nudges[("x", 1)].isEnabled()
+        assert panel.buttons["pulsa_disable"].isEnabled()
+        assert panel.buttons["pulsa_drag"].isEnabled()
+        mode = 7
+        wait(lambda: backend.pulsa_mode() == 7 and backend.ready("delta") and backend.ready("pulsa_disable"))
+        panel.refresh()
+        assert backend.ready("pulsa_movl")
+        assert backend.ready("pulsa_joints")
+        assert backend.ready("pulsa_disable")
+        assert not backend.ready("pulsa_drag")
+        assert panel.nudges[("x", 1)].isEnabled()
+        assert panel.nudges[("x", -1)].isEnabled()
+        assert panel.buttons["pulsa_movl"].isEnabled()
+        assert panel.buttons["pulsa_joints"].isEnabled()
+        assert panel.buttons["pulsa_disable"].isEnabled()
+        assert not panel.buttons["pulsa_drag"].isEnabled()
+        panel.close()
     finally:
         backend.close()
         executor.shutdown()

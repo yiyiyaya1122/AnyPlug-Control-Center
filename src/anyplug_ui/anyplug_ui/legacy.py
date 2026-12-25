@@ -57,7 +57,7 @@ DOBOT_SERVICES = {
     "pulsa_global_speed": ("/dobot_bringup_ros2/srv/SpeedFactor", "anyplug_interfaces/srv/SpeedFactor"),
 }
 PULSA_MAINTENANCE = {
-    "pulsa_enable": ("Enable robot", (4,)), "pulsa_disable": ("Disable robot", (5, 6, 10)),
+    "pulsa_enable": ("Enable robot", (4,)), "pulsa_disable": ("Disable robot", (5, 6, 7, 8, 10)),
     "pulsa_clear": ("Clear alarm", (9,)),
     "pulsa_drag": ("Start drag", (5,)), "pulsa_stop_drag": ("Stop drag", (6,)),
 }
@@ -69,6 +69,8 @@ PULSA_MODES = {1: "Initializing", 2: "Brake open", 3: "Powered off", 4: "Disable
 PULSA_STATUS = {1: "initializing", 2: "brakes_open", 3: "powered_off", 4: "disabled",
                 5: "enabled_idle", 6: "manual", 7: "running", 8: "jogging",
                 9: "alarm", 10: "paused", 11: "collision"}
+# Driver RobotStatus.is_enable is true only in idle mode 5. Running and jogging stay enabled.
+PULSA_MOTION_MODES = {5, 7, 8}
 FLEXIV_MODES = {"cartesian_tracking": "cartesian_tracking", "joint_impedance_tracking": "joint_tracking",
                 "free_drive": "free_drive", "plan_execution": "plan_execution",
                 "primitive_execution": "primitive_execution", "force_hybrid": "force_control"}
@@ -203,6 +205,15 @@ CABINET_LIFETIME = 3.5
 def fresh(readbacks, name, now, lifetime=FEEDBACK_LIFETIME):
     item = readbacks.get(name)
     return item[1] if item and now - item[0] < lifetime else None
+
+
+def pulsa_enabled_for_motion(connected, status_enable, mode):
+    """Keep jog controls ready while a Dobot step is running or jogging."""
+    if not connected:
+        return False
+    if status_enable or mode == 5:
+        return True
+    return mode in PULSA_MOTION_MODES
 
 
 def pulsa_global_speed_percent(value):
@@ -893,10 +904,21 @@ class LegacyBackend(Backend):
                     record("error", f"Missing {type_}; source install/dobot/local_setup.bash before the control center")
                     return
                 node.create_subscription(message, topic, accept, qos_profile_sensor_data)
+            def refresh_pulsa_cabinet():
+                link = self.incoming.get("dobot_link")
+                if not link:
+                    return
+                connected, idle = link[1]
+                mode_item = self.incoming.get("dobot_mode")
+                mode = mode_item[1] if mode_item else None
+                record("cabinet", (False, pulsa_enabled_for_motion(connected, idle, mode)))
+
             def pulsa_status(msg):
                 if self._ros_arm_model() == PULSA:
-                    record("dobot_dashboard", bool(msg.is_connected))
-                    record("cabinet", (False, bool(msg.is_connected and msg.is_enable)))
+                    connected, idle = bool(msg.is_connected), bool(msg.is_enable)
+                    record("dobot_dashboard", connected)
+                    record("dobot_link", (connected, idle))
+                    refresh_pulsa_cabinet()
 
             watch_pulsa("anyplug_interfaces/msg/RobotStatus", "/dobot_msgs/msg/RobotStatus", pulsa_status)
             watch_pulsa("anyplug_interfaces/msg/ToolVectorActual", "/dobot_msgs/msg/ToolVectorActual",
@@ -912,6 +934,7 @@ class LegacyBackend(Backend):
                 try:
                     values = json.loads(msg.data)
                     record("dobot_mode", int(values["robot_mode"]))
+                    refresh_pulsa_cabinet()
                     record("dobot_speed_scaling", values.get("speed_scaling"))
                     record("dobot_wrench", wrench_values(values.get("TCP_force")))
                     # The extended feedback layout omits the coordinate-system IDs.
