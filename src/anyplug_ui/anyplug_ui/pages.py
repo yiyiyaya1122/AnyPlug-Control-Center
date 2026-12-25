@@ -1,6 +1,7 @@
 import os
 from math import degrees, isfinite
 from pathlib import Path
+from time import monotonic
 
 from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QColor, QPalette
@@ -18,7 +19,8 @@ from .scene import RobotScene
 from .theme import icon
 from .widgets import (
     AXES, CameraPreview, CardDialog, Events, ToolPreview, WrenchPlot, choose_open_file, column,
-    confirm, fill_table, label, panel, row, set_chip, status_tone, table,
+    confirm, fill_table, frame_snapshot, label, overlay_toggle, panel, probe_lines, row, set_chip,
+    status_tone, table,
 )
 
 
@@ -54,12 +56,14 @@ def split(axis, *widgets, sizes=None):
 def scroll(widget):
     container = QScrollArea(widgetResizable=True)
     container.viewport().setObjectName("scrollViewport")
+    container.viewport().setAutoFillBackground(True)
     container.setWidget(widget)
     return container
 
 
 def wrap(layout):
     widget = QWidget()
+    widget.setAutoFillBackground(False)
     widget.setLayout(layout)
     return widget
 
@@ -979,24 +983,151 @@ class Tool(DevicePage):
 class Cameras(DevicePage):
     def __init__(self, backend):
         super().__init__(backend, "Cameras", "Select an image stream and inspect camera capabilities", "camera")
-        self.preview = CameraPreview()
+        self.preview = CameraPreview(inspect=True)
+        self.preview.on_inspect = self.refresh_probe
         self.tabs = QTabWidget()
         self.streams = ("RGB", "Depth", "Point cloud")
         for name in self.streams:
             self.tabs.addTab(QWidget(), name)
         self.tabs.setMaximumHeight(39)
         self.tabs.currentChanged.connect(self.refresh)
+        self.center = overlay_toggle("Center", "centerToggle", "#22d3ee")
+        self.probe = overlay_toggle("Probe", "probeToggle", "#ff3b30")
+        self.center.toggled.connect(self.inspect_changed)
+        self.probe.toggled.connect(self.inspect_changed)
         self.overlay = QCheckBox("Detection overlay", checked=True)
         self.overlay.setVisible(not getattr(backend, "legacy", False))
         self.overlay.toggled.connect(self.overlay_changed)
+        self.fields = {}
+        self.stream_chips = {}
         self.detail = label("", "muted", wrap=True)
-        self.put(split(Qt.Horizontal, panel("Camera view", wrap(column(self.tabs, self.preview)), self.overlay),
-                       panel("Stream properties", wrap(column(self.detail, None))), sizes=[740, 300]))
+        self.detail.hide()
+        toggles = QFrame(objectName="overlayToggles")
+        divider = QFrame(objectName="overlayDivider")
+        divider.setFixedWidth(1)
+        toggle_row = row(self.center, divider, self.probe, spacing=0)
+        toggle_row.setContentsMargins(2, 2, 2, 2)
+        toggles.setLayout(toggle_row)
+        toggles.setFixedHeight(32)
+        tools = row(toggles, self.overlay, spacing=10)
+        self.put(split(Qt.Horizontal, panel("Camera View", wrap(column(self.tabs, self.preview)), tools),
+                       panel("Stream Properties", self._properties_panel()), sizes=[680, 380]))
         self.wire()
+
+    def _property_card(self, title, *items):
+        card = QFrame(objectName="robotStateCard")
+        card.setLayout(column(label(title, "caption"), *items, spacing=6))
+        card.layout().setContentsMargins(10, 8, 10, 10)
+        return card
+
+    def _property_row(self, key, title, value_name="cameraInfoValue"):
+        caption = label(title, "caption")
+        caption.setMinimumWidth(78)
+        value = label("—", value_name, wrap=True)
+        value.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.fields[key] = value
+        line = row(caption, value)
+        line.setStretch(1, 1)
+        return line
+
+    def _properties_panel(self):
+        self.fields["model"] = label("—", "cameraInfoModel", wrap=True)
+        self.fields["vendor"] = label("—", "muted", wrap=True)
+        self.fields["status"] = label("Unavailable", "chip")
+        status_caption = label("Status", "caption")
+        status_caption.setMinimumWidth(78)
+        self.fields["status"].setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        identity = self._property_card(
+            "Camera",
+            self.fields["model"],
+            self.fields["vendor"],
+            row(status_caption, self.fields["status"], None),
+            self._property_row("role", "Role"),
+            self._property_row("driver", "Driver"),
+        )
+        chips = column(spacing=6)
+        for key, title in (("rgb", "RGB"), ("depth", "Depth"), ("point_cloud", "Point cloud")):
+            chip = label(title, "chip")
+            chip.setAlignment(Qt.AlignCenter)
+            chip.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            self.stream_chips[key] = chip
+            chips.addWidget(chip)
+        streams = self._property_card("Streams", chips)
+        self.topic_copy = QPushButton("Copy", objectName="robotStateCopy")
+        self.topic_copy.setCursor(Qt.PointingHandCursor)
+        self.topic_copy.clicked.connect(self.copy_topic)
+        topic_caption = label("Topic", "caption")
+        active = self._property_card(
+            "Active Stream",
+            self._property_row("stream", "Stream"),
+            self._property_row("link", "Link"),
+            row(topic_caption, None, self.topic_copy),
+            self.fields.setdefault("topic", label("—", "cameraInfoTopic", wrap=True)),
+            self._property_row("type", "Message"),
+            self._property_row("resolution", "Resolution"),
+            self._property_row("encoding", "Encoding"),
+            self._property_row("layout", "Layout"),
+            self._property_row("frame", "Frame"),
+            self._property_row("points", "Points"),
+            self._property_row("fields", "Fields"),
+            self._property_row("age", "Age"),
+        )
+        probe = self._property_card(
+            "Probe",
+            self._property_row("probe_pixel", "Pixel"),
+            self._property_row("probe_value", "Sample"),
+        )
+        body = QWidget(objectName="cameraInfo")
+        body.setAutoFillBackground(True)
+        body.setLayout(column(identity, streams, active, probe, self.detail, None, spacing=8))
+        return scroll(body)
 
     def overlay_changed(self, enabled):
         self.preview.overlay = enabled
         self.preview.update()
+
+    def inspect_changed(self, *_):
+        self.preview.show_center = self.center.isChecked()
+        self.preview.show_probe = self.probe.isChecked()
+        if not self.preview.show_probe:
+            self.preview._hover = None
+        self.preview.setCursor(Qt.CrossCursor if self.preview.show_probe else Qt.ArrowCursor)
+        self.center._sync_dot()
+        self.probe._sync_dot()
+        self.preview.update()
+        self.refresh_probe()
+
+    def copy_topic(self):
+        text = self.fields["topic"].toolTip().strip() or self.fields["topic"].text().replace("\u200b", "").strip()
+        if not text or text == "—":
+            return
+        QApplication.clipboard().setText(text)
+        self.topic_copy.setText("Copied")
+        self.topic_copy.setProperty("copied", True)
+        self.topic_copy.style().unpolish(self.topic_copy)
+        self.topic_copy.style().polish(self.topic_copy)
+        QTimer.singleShot(900, self._reset_topic_copy)
+
+    def _reset_topic_copy(self):
+        self.topic_copy.setText("Copy")
+        self.topic_copy.setProperty("copied", False)
+        self.topic_copy.style().unpolish(self.topic_copy)
+        self.topic_copy.style().polish(self.topic_copy)
+
+    def _set_field(self, key, text, tip=""):
+        widget = self.fields[key]
+        widget.setText(text)
+        widget.setToolTip(tip or (text if text not in ("", "—") else ""))
+
+    def refresh_probe(self):
+        hover = self.preview._hover if self.preview.show_probe else None
+        if not hover:
+            self._set_field("probe_pixel", "—")
+            self._set_field("probe_value", "—")
+            return
+        lines = probe_lines(self.preview.stream, hover)
+        self._set_field("probe_pixel", lines[0])
+        self._set_field("probe_value", "   ".join(lines[1:]))
 
     def refresh(self, *_):
         super().refresh()
@@ -1010,17 +1141,57 @@ class Cameras(DevicePage):
             index = 0
         live = getattr(b, "legacy", False)
         stream = self.streams[max(0, index)]
+        self.center.setEnabled(stream == "RGB")
+        self.center._sync_dot()
         source = b.camera_sources.get(d.role, {}).get(stream) if d and live else None
-        description = (f"\n\nROS topic: {source[0]}" if source else "\n\nWaiting for camera driver") if live else (
-            "\n\nFrame stream unavailable from ROS inventory"
-        )
-        self.detail.setText("\n\n".join(f"{CAPTIONS[c]}  ·  {d.capability(c)}" for c in features) + description
-                            if d else "No configured camera")
+        frame = b.camera(d.role if d else None, stream) if live else None
         if self.isVisible():
             if live:
-                self.preview.present_live(d, stream, b.camera(d.role if d else None, stream))
+                self.preview.present_live(d, stream, frame)
             else:
                 self.preview.present(d, stream)
+        snapshot = frame_snapshot(frame, stream, self.preview._image)
+        status = b.health.get(d.role, "Unavailable") if d else "Unavailable"
+        topic = source[0] if source else ""
+        wrapped = topic
+        for mark in ("/", "_", "-"):
+            wrapped = wrapped.replace(mark, mark + "\u200b")
+        link = "Live" if frame is not None else ("Waiting for frames" if source else (
+            "Waiting for camera driver" if live else "Frame stream unavailable"))
+        latest = getattr(b, "latest_frame", None)
+        age = "—"
+        if latest and d and latest[0] == (d.role, stream):
+            age = f"{max(0., monotonic() - latest[1]):.2f} s"
+        self.fields["model"].setText(model_label(d) if d else "No configured camera")
+        self.fields["vendor"].setText(f"{d.vendor}  ·  {d.role}" if d else "—")
+        set_chip(self.fields["status"], status, status_tone(status))
+        self._set_field("role", d.role if d else "—")
+        self._set_field("driver", d.driver if d else "—")
+        for key, capability in zip(features, ("RGB stream", "Depth stream", "Point cloud")):
+            supported = bool(d and d.capability(key) == "Supported")
+            set_chip(self.stream_chips[key], capability if supported else f"{capability} unavailable",
+                     "good" if supported else "")
+        self._set_field("stream", stream)
+        self._set_field("link", link)
+        self.fields["topic"].setText(wrapped or "—")
+        self.fields["topic"].setToolTip(topic)
+        self.topic_copy.setEnabled(bool(topic))
+        self._set_field("type", source[1] if source else "—")
+        self._set_field("resolution", snapshot["resolution"])
+        self._set_field("encoding", snapshot["encoding"])
+        self._set_field("layout", snapshot["layout"])
+        self._set_field("frame", snapshot["frame"])
+        self._set_field("points", snapshot["points"] if stream == "Point cloud" else "—")
+        self._set_field("fields", snapshot["fields"] if stream == "Point cloud" else "—")
+        self._set_field("age", age)
+        summary = []
+        if d:
+            summary.extend((d.role, d.vendor, model_label(d), status, stream, link, topic or "Waiting for camera driver"))
+            summary.extend(f"{CAPTIONS[c]}  ·  {d.capability(c)}" for c in features)
+        else:
+            summary.append("No configured camera")
+        self.detail.setText("\n".join(summary))
+        self.refresh_probe()
 
 
 class Force(DevicePage):

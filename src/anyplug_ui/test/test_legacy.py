@@ -19,7 +19,10 @@ from anyplug_ui.legacy import (
     dobot_offsets, joint_targets_deg, pose_targets_mm_deg, pulsa_global_speed_percent, pulsa_joint_deltas,
 )
 from anyplug_ui.pages import LegacyArmPanel
-from anyplug_ui.widgets import ros_image
+from anyplug_ui.widgets import (
+    CameraPreview, decode_point_cloud, frame_snapshot, probe_lines, ros_image, sample_depth,
+    sample_point_cloud, sample_rgb, widget_to_image,
+)
 
 
 def test_devices_follow_machine_yaml_instead_of_a_fixed_camera_list():
@@ -48,12 +51,16 @@ def test_camera_discovery_raw_preferred_and_depth_opt_in():
         "/cam_1/color/image_raw": ("sensor_msgs/msg/Image",),
         "/cam_1/depth/image_rect_raw": ("sensor_msgs/msg/Image",),
         "/camera_berxel/color/color_raw": ("sensor_msgs/msg/Image",),
+        "/camera_berxel/berxel_cloudpoint": ("sensor_msgs/msg/PointCloud2",),
+        "/cam_1/depth/color/points": ("sensor_msgs/msg/PointCloud2",),
     }
     sources = camera_topics(graph, ("cam_0", "cam_1", "cam_3", "camera_berxel"))
     assert set(sources) == {"cam_0", "cam_1", "cam_3", "camera_berxel"}
     assert sources["cam_0"]["RGB"][0].endswith("/compressed")
-    assert set(sources["cam_1"]) == {"RGB", "Depth"}
+    assert set(sources["cam_1"]) == {"RGB", "Depth", "Point cloud"}
+    assert sources["cam_1"]["Point cloud"][0] == "/cam_1/depth/color/points"
     assert "RGB" in sources["camera_berxel"]
+    assert sources["camera_berxel"]["Point cloud"][0] == "/camera_berxel/berxel_cloudpoint"
     assert not sources["cam_3"]
 
 
@@ -69,6 +76,68 @@ def test_rgb_stride_and_depth_decoding():
     image = ros_image(depth, "Depth")
     assert image.pixelColor(0, 0).red() == 0
     assert image.pixelColor(1, 0).red() > 0
+    assert sample_rgb(ros_image(rgb, "RGB"), 0, 0) == {"r": 255, "g": 0, "b": 0}
+    assert sample_depth(depth, 1, 0) == {"depth": 500, "unit": "mm"}
+    assert sample_depth(depth, 0, 0) == {"depth": None, "unit": "mm"}
+    assert probe_lines("RGB", {"x": 3, "y": 4, "r": 1, "g": 2, "b": 3}) == ("x=3  y=4", "r=1  g=2  b=3")
+    assert probe_lines("RGB", {"x": 1, "y": 2, "gray": 9}) == ("x=1  y=2", "gray=9")
+    assert probe_lines("Depth", {"x": 1, "y": 0, "depth": 500, "unit": "mm"}) == ("x=1  y=0", "depth=500 mm")
+    snapshot = frame_snapshot(SimpleNamespace(
+        encoding="rgb8", width=640, height=480, header=SimpleNamespace(frame_id="cam_0_color_optical_frame"),
+    ), "RGB")
+    assert snapshot["resolution"] == "640 × 480"
+    assert snapshot["encoding"] == "rgb8"
+    assert snapshot["frame"] == "cam_0_color_optical_frame"
+
+
+def _cloud_field(name, offset, datatype=7):
+    return SimpleNamespace(name=name, offset=offset, datatype=datatype, count=1)
+
+
+def test_organized_point_cloud_probe_reads_xyz():
+    import struct
+
+    points = (
+        (0.0, 0.0, 0.4),
+        (0.1, 0.0, 0.5),
+        (0.0, 0.1, 0.6),
+        (0.1, 0.1, 0.0),
+    )
+    cloud = SimpleNamespace(
+        width=2, height=2, point_step=12, is_bigendian=False,
+        fields=(_cloud_field("x", 0), _cloud_field("y", 4), _cloud_field("z", 8)),
+        data=b"".join(struct.pack("<fff", *point) for point in points),
+    )
+    decoded = decode_point_cloud(cloud)
+    assert decoded["organized"]
+    assert sample_point_cloud(decoded, 1, 0)["xyz"] == pytest.approx((0.1, 0.0, 0.5))
+    assert sample_point_cloud(decoded, 1, 1)["xyz"] is None
+    assert probe_lines("Point cloud", {"x": 1, "y": 0, "xyz": (0.1, 0.0, 0.5), "rgb": None}) == (
+        "x=1  y=0", "X=0.100  Y=0.000  Z=0.500",
+    )
+
+
+def test_camera_preview_probe_maps_mouse_to_rgb_pixel():
+    app = QApplication.instance() or QApplication([])
+    rgb = SimpleNamespace(encoding="rgb8", width=2, height=2, step=6, data=bytes(
+        [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]
+    ))
+    preview = CameraPreview(inspect=True)
+    preview.resize(200, 200)
+    preview.present_live(SimpleNamespace(role="cam_0"), "RGB", rgb)
+    rect = preview.view_rect()
+    pixel = widget_to_image(rect, preview._image.size(), QPointF(rect.center()))
+    assert pixel is not None
+    sample = preview.probe_sample(*pixel)
+    assert sample["x"] in (0, 1) and sample["y"] in (0, 1)
+    assert set(sample) >= {"x", "y", "r", "g", "b"}
+    preview.present_live(SimpleNamespace(role="cam_0"), "Depth", SimpleNamespace(
+        encoding="16UC1", width=2, height=1, step=4, is_bigendian=False, data=b"\xf4\x01\xf4\x01",
+    ))
+    assert preview.stream == "Depth"
+    assert preview.probe_sample(0, 0)["depth"] == 500
+    preview.close()
+    app.processEvents()
 
 
 def test_tool_buttons_stay_ready_after_a_move_command(monkeypatch):
@@ -134,6 +203,12 @@ def test_legacy_command_gating():
     assert allowed("joint", True, "idle", readbacks)
     readbacks["cabinet"] = (timestamp - 4.0, (False, True))
     assert not allowed("joint", True, "idle", readbacks)
+    assert allowed("rgi", True, "idle", readbacks)
+    assert allowed("tool_init", True, "idle", readbacks)
+    del readbacks["cabinet"]
+    assert allowed("rgi", True, "idle", readbacks)
+    assert allowed("tool_clear", True, "idle", readbacks)
+    assert not allowed("joint", True, "idle", readbacks)
 
 
 def test_pending_flexiv_command_keeps_other_buttons_ready(monkeypatch):
@@ -184,6 +259,10 @@ def test_legacy_ros_images_and_motion_requests_use_simulated_servers(monkeypatch
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("ROS_DOMAIN_ID", str(190 + os.getpid() % 28))
     monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setattr("anyplug_ui.legacy.site_machine_profiles",
+                        lambda: {"arm_main": {"model": "flexiv_rizon4"},
+                                 "tool_main": {"model": "dahuan_rgi"},
+                                 "cam_0": {"model": "realsense_d405"}})
     context = Context()
     rclpy.init(context=context)
     node = rclpy.create_node("anyplug_fake_hardware", context=context)
@@ -274,6 +353,8 @@ def test_flexiv_enable_and_disable_use_arm_trigger_services(monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setenv("ROS_DOMAIN_ID", str(190 + os.getpid() % 28))
     monkeypatch.setenv("ROS_LOCALHOST_ONLY", "1")
+    monkeypatch.setattr("anyplug_ui.legacy.site_machine_profiles",
+                        lambda: {"arm_main": {"model": "flexiv_rizon4"}})
     context = Context()
     rclpy.init(context=context)
     node = rclpy.create_node("anyplug_fake_flexiv_power", context=context)

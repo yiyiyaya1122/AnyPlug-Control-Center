@@ -212,6 +212,40 @@ QWidget#robotState QPushButton#robotStateCopy[copied="true"] {
 QWidget#robotState QLabel#section { font-size: 14px; font-weight: 700; }
 QWidget#toolInfo QLabel#caption { font-size: 12px; }
 QWidget#toolInfo QLabel#muted { font-size: 13px; }
+QWidget#cameraInfo { background: #161e28; }
+QWidget#cameraInfo QLabel#caption { font-size: 12px; }
+QWidget#cameraInfo QLabel#muted { font-size: 13px; }
+QLabel#cameraInfoModel { font-size: 20px; font-weight: 700; color: #eef4f8; }
+QLabel#cameraInfoValue {
+    font-family: "DejaVu Sans Mono"; font-size: 13px; color: #d7e5ef;
+    min-width: 120px;
+}
+QLabel#cameraInfoTopic {
+    font-family: "DejaVu Sans Mono"; font-size: 12px; color: #c5d4e0;
+    background: #0c1319; border: 1px solid #2f4252; border-radius: 5px; padding: 7px 8px;
+}
+QWidget#cameraInfo QPushButton#robotStateCopy[copied="true"] {
+    color: #7de8b0; background: #16392f; border-color: #3d8c6a;
+}
+QFrame#overlayToggles {
+    background: #101820; border: 1px solid #2b3947; border-radius: 8px;
+}
+QFrame#overlayDivider { background: #2b3947; border: none; }
+QFrame#overlayToggles QPushButton {
+    background: transparent; border: none; border-radius: 6px;
+    color: #8b9bb4; font-size: 12px; font-weight: 600;
+    padding: 0 12px 0 10px; min-height: 26px; min-width: 76px;
+}
+QFrame#overlayToggles QPushButton:!checked:hover { background: #172330; color: #d5e2ee; }
+QFrame#overlayToggles QPushButton:disabled {
+    color: #5d6b78; background: transparent;
+}
+QFrame#overlayToggles QPushButton#centerToggle:checked {
+    color: #eef7fb; background: #0d4d63;
+}
+QFrame#overlayToggles QPushButton#probeToggle:checked {
+    color: #f8eeee; background: #5a1d24;
+}
 QLabel#toolInfoModel { font-size: 22px; font-weight: 700; color: #eef4f8; }
 QLabel#toolInfoValue { font-family: "DejaVu Sans Mono"; font-size: 14px; color: #d7e5ef; }
 QLabel#toolInfoPort {

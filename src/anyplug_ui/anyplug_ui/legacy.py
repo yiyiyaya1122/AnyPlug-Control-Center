@@ -14,6 +14,7 @@ from .backend import ArmReadback, Backend, Device, Workcell, device
 
 IMAGE = "sensor_msgs/msg/Image"
 COMPRESSED = "sensor_msgs/msg/CompressedImage"
+CLOUD = "sensor_msgs/msg/PointCloud2"
 TASK_ACTION = "/task_action_server"
 STATUS_TOPIC = TASK_ACTION + "/_action/status"
 TASK_STATE = "/task_status"
@@ -248,6 +249,11 @@ def camera_topics(graph, roles=()):
                 streams[stream] = (raw, IMAGE)
             elif stream == "RGB" and compressed:
                 streams[stream] = (compressed, COMPRESSED)
+        cloud_names = ("depth/color/points", "berxel_cloudpoint", "depth/points")
+        cloud = next((f"{root}/{name}" for root in roots for name in cloud_names
+                      if CLOUD in graph.get(f"{root}/{name}", ())), None)
+        if cloud:
+            streams["Point cloud"] = (cloud, CLOUD)
         result[role] = streams
     return result
 
@@ -334,6 +340,14 @@ def allowed(key, controls, task_status, readbacks):
         lifetime = CABINET_LIFETIME if name == "cabinet" else FEEDBACK_LIFETIME
         return fresh(readbacks, name, now, lifetime)
 
+    if key in ("rgi", "tool_init", "tool_clear"):
+        cabinet = read("cabinet")
+        if cabinet is not None and cabinet[0]:
+            return False
+        tool = read("tool")
+        if tool is None:
+            return False
+        return key != "rgi" or (tool[2] and tool[3] == 0)
     cabinet = read("cabinet")
     if cabinet is None or cabinet[0]:
         return False
@@ -343,11 +357,6 @@ def allowed(key, controls, task_status, readbacks):
         return (not cabinet[1]) if key == "flexiv_enable" else bool(cabinet[1])
     if key == "pulsa_global_speed":
         return read("dobot_dashboard") is True
-    if key in ("rgi", "tool_init", "tool_clear"):
-        tool = read("tool")
-        if tool is None:
-            return False
-        return key != "rgi" or (tool[2] and tool[3] == 0)
     if key in ("pulsa_joints", "pulsa_movl"):
         return cabinet[1] and read("joint") is not None
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
@@ -436,7 +445,8 @@ class LegacyBackend(Backend):
                 streams = self.camera_sources.get(role, {})
                 devices.append(device(role, "camera", "100E" if berxel else f"D405 · {role}",
                                       "Berxel" if berxel else "RealSense",
-                                      *("depth" if name == "Depth" else "rgb" for name in streams),
+                                      *({"Depth": "depth", "Point cloud": "point_cloud"}.get(name, "rgb")
+                                        for name in streams),
                                       driver="ROS 2"))
         return Workcell("all-in-one", tuple(devices))
 
@@ -819,7 +829,7 @@ class LegacyBackend(Backend):
             from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
             from rclpy.signals import SignalHandlerOptions
             from rosidl_runtime_py.utilities import get_message, get_service
-            from sensor_msgs.msg import CompressedImage, Image, JointState
+            from sensor_msgs.msg import CompressedImage, Image, JointState, PointCloud2
             from std_msgs.msg import Int32MultiArray, String
 
             context = Context()
@@ -1067,8 +1077,9 @@ class LegacyBackend(Backend):
                         topic, kind = target
                         def frame(msg, source=selection):
                             self.frame_mailbox.append((source, monotonic(), msg))
+                        message_type = {IMAGE: Image, COMPRESSED: CompressedImage, CLOUD: PointCloud2}[kind]
                         camera_sub = node.create_subscription(
-                            Image if kind == IMAGE else CompressedImage, topic, frame,
+                            message_type, topic, frame,
                             QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability),
                         )
                     camera_key = (selection, target)

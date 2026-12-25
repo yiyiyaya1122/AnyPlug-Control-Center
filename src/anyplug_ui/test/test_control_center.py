@@ -180,7 +180,16 @@ def test_live_pages_use_ros_drivers_without_mock_controls(system):
     assert cameras.selector.count() == 1
     assert cameras.identity.text() == "RealSense  /  D405 · cam_0"
     assert "Driver" not in cameras.identity.text()
+    camera_titles = [item.text() for item in cameras.findChildren(QLabel) if item.objectName() == "section"]
+    assert "Camera View" in camera_titles
+    assert "Stream Properties" in camera_titles
+    assert cameras.fields["role"].text() == "cam_0"
+    assert cameras.fields["stream"].text() == "RGB"
     assert "Mock" not in cameras.detail.text()
+    assert cameras.center.isChecked() and cameras.probe.isChecked()
+    assert cameras.preview.inspect and cameras.preview.show_center and cameras.preview.show_probe
+    cameras.probe.setChecked(False)
+    assert not cameras.preview.show_probe
     window.navigate("End Effector")
     tool = window.pages["End Effector"]
     tool_titles = [item.text() for item in tool.findChildren(QLabel) if item.objectName() == "section"]

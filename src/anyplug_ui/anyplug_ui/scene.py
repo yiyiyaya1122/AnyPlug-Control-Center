@@ -10,7 +10,7 @@ import numpy as np
 from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation
 from PyQt5.QtCore import QLineF, QPointF, Qt, QTimer
-from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPen, QPolygonF
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QWidget
 
 try:
@@ -556,14 +556,14 @@ class RobotScene(QWidget):
         wing = head * .46
         base = tip - direction * head
         shaft = tip - direction * (head * .62)
-        halo = QPen(QColor(8, 14, 20, 170), width + 2.2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        halo = QPen(QColor(10, 16, 22, 200), width + 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(halo)
         painter.drawLine(start, shaft)
         pen = QPen(QColor(color), width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(pen)
         painter.drawLine(start, shaft)
         arrow = QPolygonF((tip, base + normal * wing, base - normal * wing))
-        painter.setPen(QPen(QColor(8, 14, 20, 160), 1))
+        painter.setPen(QPen(QColor(10, 16, 22, 210), 1.15, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.setBrush(QColor(color))
         painter.drawPolygon(arrow)
 
@@ -574,12 +574,15 @@ class RobotScene(QWidget):
         normal = QPointF(-direction.y(), direction.x())
         anchor = tip + direction * 7 + normal * 5
         font = QFont("DejaVu Sans", size)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.setPen(QColor(7, 12, 18, 210))
-        painter.drawText(anchor + QPointF(1, 1), text)
-        painter.setPen(QColor(color))
-        painter.drawText(anchor, text)
+        font.setWeight(QFont.DemiBold)
+        path = QPainterPath()
+        path.addText(anchor, font, text)
+        painter.setPen(QPen(QColor(10, 16, 22, 220), 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(path)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawPath(path)
 
     def _draw_frame_axes(self, painter, project, frame, length, labels=True, width=2.6, font_size=10):
         origin = frame[:3, 3]
@@ -591,7 +594,7 @@ class RobotScene(QWidget):
         ))
         positions, depths = project(axes)
         start = QPointF(*positions[0])
-        colors = ("#ff5d67", "#2fd48a", "#3aa0ff")
+        colors = ("#ff7380", "#4fd6a0", "#62b0ff")
         names = ("X", "Y", "Z")
         # VTK display Z grows with distance; the software projector depth grows toward the camera.
         far_first = self.vtk_scene is not None
@@ -602,9 +605,9 @@ class RobotScene(QWidget):
             self._draw_arrow(painter, start, tip, colors[index], width)
             if labels:
                 self._draw_axis_label(painter, tip, start, names[index], colors[index], font_size)
-        painter.setPen(QPen(QColor(8, 14, 20, 190), 1.2))
-        painter.setBrush(QColor("#e8eef4"))
-        painter.drawEllipse(start, 3.1, 3.1)
+        painter.setPen(QPen(QColor(10, 16, 22, 220), 1.4))
+        painter.setBrush(QColor("#f3f7fa"))
+        painter.drawEllipse(start, 3.0, 3.0)
 
     def _draw_overlays(self, painter, project):
         painter.setRenderHint(QPainter.Antialiasing)
