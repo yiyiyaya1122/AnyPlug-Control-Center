@@ -116,6 +116,16 @@ MAX_RESTARTS = 300
 RESTART_DELAY = 1.
 
 
+def driver_environment(argv):
+    if tuple(argv[:4]) != ("ros2", "launch", "realsense2_camera", "rs_launch.py"):
+        return None
+    if os.getenv("FASTRTPS_DEFAULT_PROFILES_FILE") or os.getenv("FASTDDS_DEFAULT_PROFILES_FILE"):
+        return None
+    # A 640x480 RGB8 frame exceeds the Fast DDS 2.6 default 512 KiB segment.
+    profile = Path(__file__).with_name("realsense_fastdds.xml")
+    return {**os.environ, "FASTRTPS_DEFAULT_PROFILES_FILE": str(profile)}
+
+
 def run_driver(logfile, argv):
     # The pane leads a process group. Let the driver receive Ctrl+C / Ctrl+\
     # directly. Those signals restart the driver, matching the old AnyPlug tmux
@@ -160,7 +170,7 @@ def run_driver(logfile, argv):
         for attempt in range(1, MAX_RESTARTS + 1):
             write(log, f"=== Start (attempt {attempt}/{MAX_RESTARTS}) ===\n")
             try:
-                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                process = subprocess.Popen(argv, env=driver_environment(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT)
             except OSError as error:
                 write(log, f"Could not start driver: {error}\n")

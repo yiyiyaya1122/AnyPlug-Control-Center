@@ -101,3 +101,22 @@ def test_tmux_ctrl_c_and_ctrl_backslash_restart_the_driver(runner, tmp_path):
     assert process.poll() is None
     os.killpg(process.pid, signal.SIGTERM)
     wait_for(lambda: process.poll() is not None)
+
+
+def test_realsense_dds_profile_is_scoped_to_the_camera(monkeypatch):
+    from pathlib import Path
+    from xml.etree import ElementTree
+    from anyplug_device_manager.tmux_runner import driver_environment
+
+    argv = ["ros2", "launch", "realsense2_camera", "rs_launch.py", "camera_name:=cam_0"]
+    for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    assert driver_environment(["ros2", "launch", "dobot_bringup", "dobot_bringup_ros2.launch.py"]) is None
+    path = Path(driver_environment(argv)["FASTRTPS_DEFAULT_PROFILES_FILE"])
+    root = ElementTree.parse(path)
+    assert root.findtext(".//{*}segment_size") == str(16 * 1024 * 1024)
+    assert {item.text for item in root.findall(".//{*}type")} == {"SHM", "UDPv4"}
+    for key in ("FASTRTPS_DEFAULT_PROFILES_FILE", "FASTDDS_DEFAULT_PROFILES_FILE"):
+        monkeypatch.setenv(key, "/custom.xml")
+        assert driver_environment(argv) is None
+        monkeypatch.delenv(key)
