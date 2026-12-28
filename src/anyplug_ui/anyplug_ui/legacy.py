@@ -48,6 +48,7 @@ DOBOT_SERVICES = {
     "stop": ("/dobot_bringup_ros2/srv/Stop", "anyplug_interfaces/srv/Stop"),
     "pulsa_joints": ("/dobot_bringup_ros2/srv/RelJointMovJ", "anyplug_interfaces/srv/RelJointMovJ"),
     "pulsa_movl": ("/dobot_bringup_ros2/srv/MovL", "anyplug_interfaces/srv/MovL"),
+    "pulsa_movj": ("/dobot_bringup_ros2/srv/MovJ", "anyplug_interfaces/srv/MovJ"),
     "pulsa_speed": ("/dobot_bringup_ros2/srv/VelJ", "anyplug_interfaces/srv/VelJ"),
     "pulsa_enable": ("/dobot_bringup_ros2/srv/EnableRobot", "anyplug_interfaces/srv/EnableRobot"),
     "pulsa_disable": ("/dobot_bringup_ros2/srv/DisableRobot", "anyplug_interfaces/srv/DisableRobot"),
@@ -313,12 +314,13 @@ def command_payload(key, entry):
         if not 1 <= ratio <= 100:
             raise ValueError("Global speed must be 1–100")
         return (ratio,)
-    if key == "pulsa_movl":
+    if key in ("pulsa_movl", "pulsa_movj"):
         speed, *pose = entry
         speed = int(speed)
         pose = tuple(float(value) for value in pose)
+        motion = "MovL" if key == "pulsa_movl" else "MovJ"
         if not 1 <= speed <= 100 or len(pose) != 6 or any(not isfinite(value) for value in pose):
-            raise ValueError("MovL must use speed 1–100 and six finite pose values")
+            raise ValueError(f"{motion} must use speed 1–100 and six finite pose values")
         if any(abs(value) > 360 for value in pose[3:]):
             raise ValueError("rx, ry, rz must be within ±360°")
         return (speed, *pose)
@@ -368,7 +370,7 @@ def allowed(key, controls, task_status, readbacks):
         return (not cabinet[1]) if key == "flexiv_enable" else bool(cabinet[1])
     if key == "pulsa_global_speed":
         return read("dobot_dashboard") is True
-    if key in ("pulsa_joints", "pulsa_movl"):
+    if key in ("pulsa_joints", "pulsa_movl", "pulsa_movj"):
         return cabinet[1] and read("joint") is not None
     return cabinet[1] and read("joint") is not None and (key != "delta" and key != "tool_delta" or read("tcp") is not None)
 
@@ -531,7 +533,7 @@ class LegacyBackend(Backend):
                 self.stop_pending = False
             elif key not in ("rgi_stop", "rgi", "tool_init", "tool_clear"):
                 self.pending = bool(self.command_mailbox)
-            if key in ("delta", "pulsa_joints", "pulsa_movl") and not success and self.arm_model() == PULSA:
+            if key in ("delta", "pulsa_joints", "pulsa_movl", "pulsa_movj") and not success and self.arm_model() == PULSA:
                 self.pulsa_motion_error = message
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · {message}"
@@ -680,7 +682,7 @@ class LegacyBackend(Backend):
             return "Automatic task active or idle state unknown."
         if self.task_busy():
             return "Waypoint task active."
-        motion = {"delta", "pulsa_joints", "pulsa_movl"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
+        motion = {"delta", "pulsa_joints", "pulsa_movl", "pulsa_movj"} if pulsa else {"joint", "pose", "delta", "tool_delta", "mode"}
         if not self.endpoints & motion:
             if pulsa:
                 return "Pulsa7 RelMovLUser is unavailable. Check the Dobot driver log."
@@ -689,7 +691,7 @@ class LegacyBackend(Backend):
             return message or self.control_setup_message or "Motion services unavailable. Check task_handle and Driver logs."
         if self.pending:
             return "Waiting for a legacy service reply."
-        return ("Commands go to Pulsa7. Pose targets use MovL; base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
+        return ("Commands go to Pulsa7. Pose targets use MovL or MovJ; base steps use RelMovLUser; joint angles use RelJointMovJ." if pulsa else
                 "Commands go to the legacy ROS services. Review the event log for controller replies.")
 
     def pulsa_mode(self):
@@ -818,7 +820,7 @@ class LegacyBackend(Backend):
         else:
             if key not in ("rgi", "tool_init", "tool_clear"):
                 self.pending = True
-            if key in ("delta", "pulsa_joints", "pulsa_movl"):
+            if key in ("delta", "pulsa_joints", "pulsa_movl", "pulsa_movj"):
                 self.pulsa_motion_error = ""
             if key in PULSA_MAINTENANCE:
                 self.pulsa_maintenance_reply = f"{PULSA_MAINTENANCE[key][0]} · waiting for controller reply"
@@ -1262,7 +1264,7 @@ class LegacyBackend(Backend):
                 req.param_value = ["user=0"]
             elif key == "pulsa_global_speed":
                 req.ratio = int(payload[0])
-            elif key == "pulsa_movl":
+            elif key in ("pulsa_movl", "pulsa_movj"):
                 speed, pose = int(payload[0]), payload[1:]
                 req.mode = False
                 req.a, req.b, req.c, req.d, req.e, req.f = pose

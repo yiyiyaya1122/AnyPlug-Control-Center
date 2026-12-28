@@ -20,7 +20,7 @@ DEFAULT_SPANS = {
     "eye-in-hand": {"translation_span_mm": 40.0, "rotation_span_deg": 15.0},
     "eye-to-hand": {"translation_span_mm": 25.0, "rotation_span_deg": 10.0},
 }
-# Unit offsets in the TCP frame: translation scale, then XYZ Euler degrees scale.
+# Unit offsets in the flange frame: translation scale, then XYZ Euler degrees scale.
 OFFSET_LIBRARY = (
     (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     (1.0, 0.0, 0.0, 0.0, 0.0, 0.0),

@@ -8,6 +8,7 @@ import numpy as np
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from scipy.spatial.transform import Rotation
+from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 
@@ -18,7 +19,8 @@ from .legacy import PULSA_POSE_SERVICE, parse_pulsa_pose, pose_values, pulsa_pos
 
 FLEXIV = "flexiv_rizon4"
 PULSA = "dobot_pulsa7"
-FLEXIV_TOPIC = "/robot/feedback_arm_tcp"
+FLEXIV_TOPIC = "/robot/feedback_arm_flange"
+FLEXIV_TCP_TOPIC = "/robot/feedback_arm_tcp"
 FLEXIV_MODE_TOPIC = "/robot/status_mode"
 FLEXIV_CABINET_TOPIC = "/cabinet/io_stat"
 PULSA_TOPIC = "/dobot_bringup_ros2/msg/FeedInfo"
@@ -85,8 +87,8 @@ def camera_intrinsics(image, info, rectified):
 
 
 class CalibrationROS(Node):
-    def __init__(self, arm_model, color_topic, info_topic, rectified):
-        super().__init__("anyplug_handeye")
+    def __init__(self, arm_model, color_topic, info_topic, rectified, node_name="anyplug_handeye"):
+        super().__init__(node_name)
         self.arm_model = arm_model
         self.color_topic = color_topic
         self.info_topic = info_topic
@@ -95,6 +97,7 @@ class CalibrationROS(Node):
         self.frame = None
         self.info = None
         self.pose = None
+        self.tcp_pose = None
         self.feed = None
         self.pose_type = self.pose_client = None
         self.move_type = self.move_client = None
@@ -108,7 +111,8 @@ class CalibrationROS(Node):
         self.create_subscription(CameraInfo, info_topic, self._camera_info, SENSOR_QOS)
         if arm_model == FLEXIV:
             from anyplug_interfaces.msg import FlexivState, FlexivTcpState
-            self.create_subscription(FlexivTcpState, FLEXIV_TOPIC, self._flexiv, SENSOR_QOS)
+            self.create_subscription(PoseStamped, FLEXIV_TOPIC, self._flexiv_flange, SENSOR_QOS)
+            self.create_subscription(FlexivTcpState, FLEXIV_TCP_TOPIC, self._flexiv_tcp, SENSOR_QOS)
             self.create_subscription(String, FLEXIV_MODE_TOPIC, self._flexiv_mode, SENSOR_QOS)
             self.create_subscription(FlexivState, FLEXIV_CABINET_TOPIC, self._flexiv_cabinet, SENSOR_QOS)
             self._prepare_flexiv_motion()
@@ -136,18 +140,32 @@ class CalibrationROS(Node):
         with self.ready:
             self.info = msg
 
-    def _flexiv(self, msg):
-        data = np.asarray(pose_values(msg.pose), dtype=float)
-        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+    def _pose_from_msg(self, pose, stamp, source, frame):
+        data = np.asarray(pose_values(pose), dtype=float)
         age = self.get_clock().now().nanoseconds * 1e-9 - stamp
         if not np.isfinite(data).all() or not 0.9 < np.linalg.norm(data[3:]) < 1.1:
-            return
+            return None
         if stamp <= 0 or not -0.05 <= age <= MAX_FEEDBACK_AGE:
+            return None
+        return RobotPose(transform(Rotation.from_quat(data[3:]).as_matrix(), data[:3]),
+                         monotonic() - max(0, age), source, frame or "world")
+
+    def _flexiv_flange(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        candidate = self._pose_from_msg(msg.pose, stamp, FLEXIV_TOPIC, msg.header.frame_id)
+        if candidate is None:
             return
-        candidate = RobotPose(transform(Rotation.from_quat(data[3:]).as_matrix(), data[:3]),
-                              monotonic() - max(0, age), FLEXIV_TOPIC, msg.header.frame_id or "world")
         with self.ready:
             self.pose = candidate
+            self.ready.notify_all()
+
+    def _flexiv_tcp(self, msg):
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        candidate = self._pose_from_msg(msg.pose, stamp, FLEXIV_TCP_TOPIC, msg.header.frame_id)
+        if candidate is None:
+            return
+        with self.ready:
+            self.tcp_pose = candidate
             self.ready.notify_all()
 
     def _pulsa(self, msg):
@@ -230,14 +248,14 @@ class CalibrationROS(Node):
         now = monotonic()
         if self.arm_model == FLEXIV:
             if pose is None or now - pose.received > MAX_FEEDBACK_AGE:
-                return False, f"Waiting for fresh Flexiv TCP feedback on {FLEXIV_TOPIC}"
-            return True, f"Flexiv feedback TCP · {pose.frame}"
+                return False, f"Waiting for fresh Flexiv flange feedback on {FLEXIV_TOPIC}"
+            return True, f"Flexiv flange · {pose.frame}"
         if feed is None or now - feed.received > MAX_FEEDBACK_AGE:
             return False, f"Waiting for fresh Pulsa7 feedback on {PULSA_TOPIC}"
         if feed.mode not in (4, 5, 6):
             return False, f"Pulsa7 robot mode {feed.mode}: stop and wait for an idle/teach state"
         if feed.pose is not None:
-            return True, "Pulsa7 feedback · User 0 / Tool 0"
+            return True, "Pulsa7 flange · User 0 / Tool 0"
         if self.pose_client is None or not self.pose_client.service_is_ready():
             return False, self.robot_input_error or f"Waiting for {PULSA_POSE_SERVICE[0]}"
         return True, "Pulsa7 GetPose ready · User 0 / Tool 0"
@@ -315,6 +333,10 @@ class CalibrationROS(Node):
                     self.move_client = self.create_client(self.move_type, pose_path)
                 if self.move_client is None or not self.move_client.service_is_ready():
                     return False, self.motion_error or "Waiting for Flexiv arm_to_pose."
+            with self.ready:
+                tcp = self.tcp_pose
+            if tcp is None or monotonic() - tcp.received > MAX_FEEDBACK_AGE:
+                return False, f"Waiting for fresh Flexiv TCP feedback on {FLEXIV_TCP_TOPIC}"
             return True, "Flexiv ready for pose motion"
         with self.ready:
             feed = self.feed
@@ -386,8 +408,9 @@ class CalibrationROS(Node):
             if getattr(reply, "res", 1) != 0:
                 raise ValueError(f"Pulsa7 MovL rejected the planned pose (code {reply.res})")
         else:
+            command = self._flexiv_tcp_target(target)
             request = self.move_type.Request()
-            x, y, z, qx, qy, qz, qw = flexiv_pose_xyzw(target)
+            x, y, z, qx, qy, qz, qw = flexiv_pose_xyzw(command)
             request.target_pose.position.x = x
             request.target_pose.position.y = y
             request.target_pose.position.z = z
@@ -399,6 +422,42 @@ class CalibrationROS(Node):
             if not reply.success:
                 raise ValueError(reply.message or "Flexiv did not reach the planned pose")
         self._wait_until_arrived(target, interrupted)
+
+    def _flexiv_tcp_target(self, flange_target):
+        flange = self.current_pose()
+        with self.ready:
+            tcp = self.tcp_pose
+        if tcp is None or monotonic() - tcp.received > MAX_FEEDBACK_AGE:
+            raise ValueError(f"Waiting for fresh Flexiv TCP feedback on {FLEXIV_TCP_TOPIC}")
+        mount = np.linalg.inv(flange.matrix) @ tcp.matrix
+        return np.asarray(flange_target, dtype=float) @ mount
+
+    def sample_mode(self):
+        if self.arm_model == FLEXIV:
+            with self.ready:
+                return (self.flexiv_mode or "").strip().lower()
+        with self.ready:
+            feed = self.feed
+        return "" if feed is None else str(feed.mode)
+
+    def current_flange(self):
+        ok, reason = self.robot_status()
+        if not ok:
+            raise ValueError(reason)
+        with self.ready:
+            pose = self.pose if self.arm_model == FLEXIV else (None if self.feed is None else self.feed.pose)
+        if pose is not None and monotonic() - pose.received <= MAX_FEEDBACK_AGE:
+            return pose
+        return self.robot()
+
+    def flange_snapshot(self):
+        try:
+            pose = self.current_flange()
+        except ValueError as error:
+            return dict(ok=False, message=str(error), source="", frame="", mode=self.sample_mode(),
+                        received_at=0.0, T_base_flange=None)
+        return dict(ok=True, message="", source=pose.source, frame=pose.frame, mode=self.sample_mode(),
+                    received_at=pose.received, T_base_flange=pose.matrix.tolist())
 
     def _wait_until_arrived(self, target, interrupted=None):
         deadline = monotonic() + MOVE_TIMEOUT

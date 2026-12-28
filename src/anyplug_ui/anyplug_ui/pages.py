@@ -512,15 +512,21 @@ class LegacyArmPanel(QWidget):
         self.pose_note = ""
         self.pose_line = HintLineEdit("x, y, z, rx, ry, rz")
         self.pose_line.setToolTip("x, y, z in millimetres and rx, ry, rz in degrees, user=0 tool=0.")
+        self.pose_motion = QComboBox()
+        self.pose_motion.addItem("MovL", "pulsa_movl")
+        self.pose_motion.addItem("MovJ", "pulsa_movj")
+        self.pose_motion.setToolTip("MovL keeps a straight flange path. MovJ uses joint motion to the same pose.")
+        self.pose_motion.currentIndexChanged.connect(lambda *_: self.refresh())
         self.pose_speed = QSpinBox()
         self.pose_speed.setRange(1, 100)
         self.pose_speed.setValue(10)
         self.pose_speed.setSuffix(" %")
         self.pose_speed.setMaximumWidth(108)
-        self.pose_speed.setToolTip("MovL speed ratio for this pose target. Lower is slower.")
+        self.pose_speed_label = label("MovL speed", "caption")
         pose_layout = column(spacing=6)
         pose_layout.addWidget(self.pose_line)
-        pose_layout.addLayout(row(label("MovL speed", "caption"), None, self.pose_speed))
+        pose_layout.addLayout(row(label("Motion", "caption"), None, self.pose_motion))
+        pose_layout.addLayout(row(self.pose_speed_label, None, self.pose_speed))
 
         def use_current_pose(*_args):
             flange = getattr(self.backend, "flange", {}).get("arm_main")
@@ -535,6 +541,9 @@ class LegacyArmPanel(QWidget):
             self.pose_note = ""
             self.refresh()
 
+        def pose_command():
+            return self.pose_motion.currentData() or "pulsa_movl"
+
         def send_pose(*_args):
             try:
                 pose = pose_targets_mm_deg(self.pose_line.text())
@@ -543,11 +552,10 @@ class LegacyArmPanel(QWidget):
                 self.refresh()
                 return
             self.pose_note = ""
-            self.backend.execute("pulsa_movl", (self.pose_speed.value(), *pose))
+            self.backend.execute(pose_command(), (self.pose_speed.value(), *pose))
 
         pose_current = action("Use current pose", use_current_pose)
         pose_move = action("Move to pose", send_pose, "primary")
-        pose_move.setToolTip("Sends one MovL to this user-0 / tool-0 pose at the selected speed.")
         self.buttons["pulsa_movl"] = pose_move
         pose_layout.addLayout(row(pose_current, pose_move))
 
@@ -635,12 +643,23 @@ class LegacyArmPanel(QWidget):
             title = f"{sign_label}{axis}"
             if button.text() != title:
                 button.setText(title)
+        pose_key = self.pose_motion.currentData() or "pulsa_movl"
+        pose_name = "MovJ" if pose_key == "pulsa_movj" else "MovL"
+        self.pose_speed_label.setText(f"{pose_name} speed")
+        self.pose_speed.setToolTip(f"{pose_name} speed ratio for this pose target. Lower is slower.")
+        pose_move = self.buttons["pulsa_movl"]
+        pose_move.setEnabled(self.backend.ready(pose_key))
+        pose_move.setToolTip(
+            "Sends one MovJ to this user-0 / tool-0 pose at the selected speed. Joint motion; the flange path is not a straight line."
+            if pose_key == "pulsa_movj" else
+            "Sends one MovL to this user-0 / tool-0 pose at the selected speed."
+        )
         for name, panel in self.model_panels.items():
             panel.setVisible(name == model)
         notes = [note for note in (self.pose_note, self.joint_note) if note]
         reason = self.backend.arm_control_reason()
         if reason in (
-            "Commands go to Pulsa7. Pose targets use MovL; base steps use RelMovLUser; joint angles use RelJointMovJ.",
+            "Commands go to Pulsa7. Pose targets use MovL or MovJ; base steps use RelMovLUser; joint angles use RelJointMovJ.",
             "Commands go to the legacy ROS services. Review the event log for controller replies.",
         ):
             reason = ""
@@ -1325,19 +1344,41 @@ class Tasks(Page):
 
 class Calibration(Page):
     def __init__(self, backend):
-        super().__init__(backend, "Calibration", "Hand-eye calibration for the workcell arm and cameras")
-        self.handeye = None
+        super().__init__(backend, "Calibration", "Hand-eye and TCP calibration for the workcell arm and cameras")
+        self.handeye = self.tcp = self.tabs = None
         if getattr(backend, "legacy", False):
             from .handeye import HandEyePanel
+            from .tcp import TcpPanel
 
             self.handeye = HandEyePanel(backend)
-            self.put(self.handeye)
+            self.tcp = TcpPanel(backend)
+            self.tabs = QTabWidget()
+            self.tabs.addTab(self.handeye, "Hand-eye")
+            self.tabs.addTab(self.tcp, "TCP")
+            self.tabs.currentChanged.connect(self._tab)
+            self.put(self.tabs)
             return
         self.put(label("Calibration unavailable", "muted"))
+
+    def _tab(self, index):
+        if self.tcp is not None:
+            self.tcp.activate(self.isVisible() and index == 1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.tcp is not None:
+            self.tcp.activate(self.tabs.currentIndex() == 1)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.tcp is not None:
+            self.tcp.activate(False)
 
     def refresh(self):
         if self.handeye is not None:
             self.handeye.refresh()
+        if self.tcp is not None:
+            self.tcp.refresh()
 
 
 class Diagnostics(Page):

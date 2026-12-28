@@ -3,11 +3,13 @@ import argparse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import signal
 from threading import Lock, Thread
 from time import monotonic, sleep
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -41,13 +43,120 @@ def save_json(path, data):
     temporary.replace(path)
 
 
+def result_file(results_dir, run_id):
+    if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or run_id in (".", ".."):
+        raise ValueError("Invalid calibration run")
+    path = (Path(results_dir) / run_id / "handeye_result.json").resolve()
+    root = Path(results_dir).resolve()
+    if root not in path.parents:
+        raise ValueError("Invalid calibration run")
+    return path
+
+
+def camera_calibration_from_samples(samples):
+    if not samples:
+        raise ValueError("No samples to summarise camera calibration")
+    width, height = samples[0]["image_size"]
+    matrix = samples[0]["camera_matrix"]
+    distortion = samples[0]["distortion"]
+    for sample in samples:
+        if sample.get("image_size") != [width, height]:
+            raise ValueError("Samples use mixed image resolutions")
+    return dict(source="camera_info", sample_count=len(samples), image_width=width, image_height=height,
+                camera_matrix=matrix, dist_coeffs=distortion)
+
+
+def acceptance_from_solve(solved):
+    method = solved["methods"][solved["recommended_method"]]
+    quality = method["validation"]
+    finite = all(math.isfinite(quality[key][stat]) for key in quality for stat in ("mean", "max"))
+    return dict(passed=bool(finite), failure="" if finite else "Hand-eye residuals are not finite")
+
+
+def load_result(results_dir, run_id):
+    path = result_file(results_dir, run_id)
+    if not path.is_file():
+        raise ValueError("Calibration result not found")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError("Calibration result is invalid")
+    return data
+
+
+def catalog_results(results_dir):
+    items = []
+    root = Path(results_dir)
+    if not root.is_dir():
+        return items
+    for path in sorted(root.glob("*/handeye_result.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or data.get("calibration_mode") != "eye-in-hand":
+            continue
+        camera = data.get("camera_calibration") or {}
+        width, height = camera.get("image_width"), camera.get("image_height")
+        items.append(dict(
+            run_id=path.parent.name,
+            generated_at=data.get("generated_at") or path.parent.name,
+            recommended_method=data.get("recommended_method", ""),
+            accepted=bool((data.get("acceptance") or {}).get("passed")),
+            robot_reference_mode=data.get("robot_reference_mode", ""),
+            has_tcp_to_flange_mount=bool(data.get("tcp_to_flange_mount")),
+            image_resolution=f"{width}×{height}" if width and height else "",
+        ))
+    return items
+
+
+def attach_mount_to_result(results_dir, run_id, mount):
+    if not isinstance(mount, dict):
+        raise ValueError("Mount pose is invalid")
+    if mount.get("parent_frame") != "flange" or mount.get("child_frame") != "tcp":
+        raise ValueError("Only a flange-to-TCP mount can be saved")
+    translation = mount.get("translation_mm_xyz")
+    orientation = mount.get("orientation_rpy_deg")
+    if (not isinstance(translation, list) or len(translation) != 3
+            or not isinstance(orientation, list) or len(orientation) != 3):
+        raise ValueError("Mount pose needs XYZ translation and Roll/Pitch/Yaw")
+    try:
+        values = [float(value) for value in (*translation, *orientation)]
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("TCP pose must contain valid numbers") from error
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("Mount pose must be finite")
+    path = result_file(results_dir, run_id)
+    result = load_result(results_dir, run_id)
+    if result.get("calibration_mode") != "eye-in-hand":
+        raise ValueError("TCP can only be bound to an eye-in-hand result")
+    if result.get("robot_reference_mode") != "flange":
+        raise ValueError("This result is not referenced to the flange. Recalibrate hand-eye first")
+    if not result.get("recommended_method") or not (result.get("acceptance") or {}).get("passed"):
+        raise ValueError("The selected result is missing or did not pass acceptance")
+    if not result.get("camera_calibration"):
+        raise ValueError("The selected result has no camera calibration")
+    distance = math.hypot(*values[:3])
+    result["tcp_to_flange_mount"] = dict(
+        parent_frame="flange", child_frame="tcp",
+        translation_mm_xyz=values[:3], translation_distance_mm=distance,
+        orientation_rpy_deg=values[3:],
+        orientation_convention="extrinsic XYZ, equivalent to Rz(yaw) * Ry(pitch) * Rx(roll)",
+    )
+    result["mount_updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    save_json(path, result)
+    return result
+
+
 class CalibrationSession:
     def __init__(self, ros, args):
         self.ros = ros
         self.mode = args.calibration_mode
         self.grid = CircleGrid(args.pattern_cols, args.pattern_rows, args.circle_spacing, args.grid_type == "asymmetric")
         self.min_samples = args.min_samples
-        self.directory = args.results_dir / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{self.mode}-{args.arm_model}"
+        self.results_dir = args.results_dir
+        self.purpose = getattr(args, "purpose", "handeye")
+        self.directory = (args.results_dir if self.purpose == "tcp" else
+                          args.results_dir / f"{datetime.now():%Y%m%d-%H%M%S-%f}-{self.mode}-{args.arm_model}")
         self.samples = []
         self.result = None
         self.message = "Detect the board, then capture with the arm stationary."
@@ -123,7 +232,7 @@ class CalibrationSession:
         self.reference = second.frame
         sample = dict(
             sample_id=index, T_base_tcp=second.matrix.tolist(), T_camera_target=target.tolist(),
-            robot_reference_mode="tcp", calibration_mode=self.mode,
+            robot_reference_mode="flange", calibration_mode=self.mode,
             robot_pose_source=second.source, reprojection_rms_px=rms, image=image_file,
             image_stamp=[stamp.sec, stamp.nanosec], image_size=[msg.width, msg.height],
             camera_matrix=K.tolist(), distortion=D.tolist(),
@@ -140,9 +249,9 @@ class CalibrationSession:
     def metadata(self):
         pulsa = self.ros.arm_model == PULSA
         return dict(
-            run_id=self.directory.name, calibration_mode=self.mode, robot_reference_mode="tcp",
+            run_id=self.directory.name, calibration_mode=self.mode, robot_reference_mode="flange",
             arm_model=self.ros.arm_model, robot_base_frame=self.reference,
-            robot_tool_reference="dobot_tool0" if pulsa else "flexiv_feedback_tcp",
+            robot_tool_reference="dobot_tool0" if pulsa else "flexiv_feedback_flange",
             camera_optical_frame=self.camera_frame, color_topic=self.ros.color_topic,
             camera_info_topic=self.ros.info_topic, color_rectified=self.ros.rectified,
             grid_type="asymmetric" if self.grid.asymmetric else "symmetric",
@@ -171,7 +280,11 @@ class CalibrationSession:
     def calibrate(self):
         if len(self.samples) < self.min_samples:
             raise ValueError(f"Capture at least {self.min_samples} samples first")
-        result = {**self.metadata(), "sample_count": len(self.samples), **solve(self.samples, self.mode)}
+        solved = solve(self.samples, self.mode)
+        result = {**self.metadata(), "sample_count": len(self.samples),
+                  "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                  "camera_calibration": camera_calibration_from_samples(self.samples),
+                  "acceptance": acceptance_from_solve(solved), **solved}
         save_json(self.directory / "handeye_result.json", result)
         self.result = result
         return f"Saved {result['result_transform']} to {self.directory / 'handeye_result.json'}"
@@ -205,10 +318,12 @@ class CalibrationSession:
             calibration_mode_label="Eye in hand" if self.mode == "eye-in-hand" else "Eye to hand",
             camera=camera, camera_ok=camera_ok, robot=robot, robot_ok=robot_ok,
             motion_ready=motion_ready, motion=motion,
+            motion_running=bool(sequence.get("sequence_active")),
+            flange=self.flange_payload(),
             arm_model=self.ros.arm_model, capture_ready=camera_ok and robot_ok,
             capture_status=capture_status,
             message=self.message, pattern=self.pattern, sample_count=len(samples), min_samples=self.min_samples,
-            save_path=str(self.directory), result=result, result_matrix=matrix,
+            purpose=self.purpose, save_path=str(self.directory), result=result, result_matrix=matrix,
             samples=[dict(id=s["sample_id"], pattern=f"{s['reprojection_rms_px']:.2f} px",
                           z=f"{s['T_camera_target'][2][3]:.3f} m",
                           robot_position=", ".join(f"{row[3]:.3f}" for row in s["T_base_tcp"][:3]),
@@ -216,6 +331,29 @@ class CalibrationSession:
                      for s in samples],
             **sequence,
         )
+
+    def flange_payload(self):
+        snapshot = getattr(self.ros, "flange_snapshot", None)
+        if callable(snapshot):
+            return snapshot()
+        try:
+            pose = self.ros.robot()
+        except (ValueError, AttributeError) as error:
+            return dict(ok=False, message=str(error), source="", frame="", mode="",
+                        received_at=0.0, T_base_flange=None)
+        matrix = getattr(pose, "matrix", None)
+        return dict(ok=matrix is not None, message="" if matrix is not None else "Waiting for flange feedback",
+                    source=getattr(pose, "source", ""), frame=getattr(pose, "frame", ""),
+                    mode=getattr(self.ros, "sample_mode", lambda: "")(),
+                    received_at=float(getattr(pose, "received", monotonic())),
+                    T_base_flange=None if matrix is None else np.asarray(matrix).tolist())
+
+    def native_jpeg(self):
+        frame, _, _, _ = self._frame()
+        ok, data = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        if not ok:
+            raise ValueError("Could not encode the preview")
+        return data.tobytes()
 
     def _sequence_action(self, name, payload=None):
         if payload:
@@ -400,11 +538,33 @@ class SessionHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_bytes(self, data, content_type):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):
         session = self.server.session
-        if self.path == "/api/status":
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        if parsed.path == "/api/status":
             self.send_json(session.status())
-        elif self.path == "/video.mjpg":
+        elif parsed.path == "/camera.jpg":
+            try:
+                self.send_bytes(session.native_jpeg(), "image/jpeg")
+            except (ValueError, cv2.error) as error:
+                self.send_json({"ok": False, "message": str(error)})
+        elif parsed.path == "/api/results":
+            self.send_json({"results": catalog_results(session.results_dir)})
+        elif parsed.path == "/api/result":
+            try:
+                self.send_json(load_result(session.results_dir, (query.get("run") or [""])[0]))
+            except (ValueError, OSError, json.JSONDecodeError) as error:
+                self.send_json({"ok": False, "message": str(error)})
+        elif parsed.path == "/video.mjpg":
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.end_headers()
@@ -448,6 +608,22 @@ class SessionHandler(BaseHTTPRequestHandler):
             "/api/start_sequence": "start_sequence", "/api/confirm_pose": "confirm_pose",
             "/api/pause_sequence": "pause_sequence", "/api/skip_pose": "skip_pose",
         }.get(self.path)
+        if self.path == "/api/attach_mount":
+            if session.sequence.active():
+                self.send_json({"ok": False, "message": "Pause the sequence before saving TCP."})
+                return
+            try:
+                payload = self.read_payload()
+                result = attach_mount_to_result(session.results_dir, payload.get("run_id", ""), payload.get("mount"))
+                if session.directory.name == result.get("run_id"):
+                    session.result = result
+                self.send_json({"ok": True, "message": "Saved TCP relative to the flange", "result": result})
+            except (ValueError, OSError, json.JSONDecodeError) as error:
+                self.send_json({"ok": False, "message": str(error)})
+            return
+        if session.purpose == "tcp":
+            self.send_json({"ok": False, "message": "TCP session is read-only. Record poses on the TCP page."})
+            return
         if action is None and sequence_action is None:
             self.send_error(404)
             return
@@ -474,6 +650,7 @@ class SessionHandler(BaseHTTPRequestHandler):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm-model", required=True, choices=[FLEXIV, PULSA])
+    parser.add_argument("--purpose", choices=["handeye", "tcp"], default="handeye")
     parser.add_argument("--port", type=int, default=8050)
     parser.add_argument("--calibration-mode", choices=["eye-in-hand", "eye-to-hand"], default="eye-in-hand")
     parser.add_argument("--sampling-mode", choices=list(SAMPLING_MODES), default="manual")
@@ -514,7 +691,8 @@ def main():
     worker = None
     try:
         try:
-            node = CalibrationROS(args.arm_model, args.color_topic, args.camera_info_topic, args.image_rectified)
+            node = CalibrationROS(args.arm_model, args.color_topic, args.camera_info_topic, args.image_rectified,
+                                  "anyplug_tcp" if args.purpose == "tcp" else "anyplug_handeye")
         except ImportError as error:
             raise SystemExit(f"Load the ROS workspace for {args.arm_model}: {error}") from error
         server = ThreadingHTTPServer(("127.0.0.1", args.port), SessionHandler)
@@ -530,7 +708,8 @@ def main():
 
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
-        print(f"Calibration ready on 127.0.0.1:{args.port} · {args.arm_model} · {server.session.directory}", flush=True)
+        ready = "TCP" if args.purpose == "tcp" else "Calibration"
+        print(f"{ready} ready on 127.0.0.1:{args.port} · {args.arm_model} · {server.session.directory}", flush=True)
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

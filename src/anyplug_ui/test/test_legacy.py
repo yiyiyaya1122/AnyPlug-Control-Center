@@ -266,7 +266,7 @@ def test_pending_pulsa_step_keeps_other_buttons_ready(monkeypatch):
         backend.managed = False
         backend.task_status = "idle"
         backend.site_profiles = {"arm_main": {"model": "dobot_pulsa7"}}
-        backend.endpoints = {"delta", "stop", "pulsa_movl", "pulsa_joints", "pulsa_disable",
+        backend.endpoints = {"delta", "stop", "pulsa_movl", "pulsa_movj", "pulsa_joints", "pulsa_disable",
                              "pulsa_drag", "pulsa_global_speed"}
         backend.readbacks = {
             "cabinet": (now, (False, True)),
@@ -278,6 +278,7 @@ def test_pending_pulsa_step_keeps_other_buttons_ready(monkeypatch):
         backend.pending = True
         assert backend.ready("delta")
         assert backend.ready("pulsa_movl")
+        assert backend.ready("pulsa_movj")
         assert backend.ready("pulsa_joints")
         assert backend.ready("pulsa_disable")
         assert backend.ready("pulsa_global_speed")
@@ -638,6 +639,7 @@ def test_pulsa_running_feedback_keeps_base_steps_ready(monkeypatch):
 
     node.create_service(srv.RelMovLUser, prefix + "/srv/RelMovLUser", accept)
     node.create_service(srv.MovL, prefix + "/srv/MovL", accept)
+    node.create_service(srv.MovJ, prefix + "/srv/MovJ", accept)
     node.create_service(srv.RelJointMovJ, prefix + "/srv/RelJointMovJ", accept)
     node.create_service(srv.Stop, prefix + "/srv/Stop", accept)
     node.create_service(srv.DisableRobot, prefix + "/srv/DisableRobot", accept)
@@ -657,8 +659,8 @@ def test_pulsa_running_feedback_keeps_base_steps_ready(monkeypatch):
         assert predicate(), list(backend.events)
 
     try:
-        wait(lambda: backend.ready("delta") and backend.ready("pulsa_movl") and backend.ready("pulsa_joints")
-             and backend.ready("pulsa_disable") and backend.ready("pulsa_drag"))
+        wait(lambda: backend.ready("delta") and backend.ready("pulsa_movl") and backend.ready("pulsa_movj")
+             and backend.ready("pulsa_joints") and backend.ready("pulsa_disable") and backend.ready("pulsa_drag"))
         panel = LegacyArmPanel(backend)
         panel.refresh()
         assert panel.nudges[("x", 1)].isEnabled()
@@ -668,6 +670,7 @@ def test_pulsa_running_feedback_keeps_base_steps_ready(monkeypatch):
         wait(lambda: backend.pulsa_mode() == 7 and backend.ready("delta") and backend.ready("pulsa_disable"))
         panel.refresh()
         assert backend.ready("pulsa_movl")
+        assert backend.ready("pulsa_movj")
         assert backend.ready("pulsa_joints")
         assert backend.ready("pulsa_disable")
         assert not backend.ready("pulsa_drag")
@@ -774,6 +777,9 @@ def test_pulsa_steps_use_the_cr_relative_move_service():
     movl_services = {**services, "/dobot_bringup_ros2/srv/MovL": ("anyplug_interfaces/srv/MovL",)}
     assert discover_services(movl_services, "dobot_pulsa7")["pulsa_movl"][0].endswith("/MovL")
     assert "pulsa_movl" not in discover_services(movl_services, "flexiv_rizon4")
+    movj_services = {**services, "/dobot_bringup_ros2/srv/MovJ": ("anyplug_interfaces/srv/MovJ",)}
+    assert discover_services(movj_services, "dobot_pulsa7")["pulsa_movj"][0].endswith("/MovJ")
+    assert "pulsa_movj" not in discover_services(movj_services, "flexiv_rizon4")
 
 
 def test_rgi_keeps_an_endpoint_when_both_tool_services_are_present():
@@ -903,10 +909,13 @@ def test_pulsa_pose_line_sends_movl_in_mm_and_degrees():
     assert pose_targets_mm_deg("450, -30, 400, -90, 0, -90") == target
     assert pose_targets_mm_deg("450 -30 400 -90 0 -90") == target
     assert command_payload("pulsa_movl", (10, *target)) == (10, *target)
+    assert command_payload("pulsa_movj", (10, *target)) == (10, *target)
     with pytest.raises(ValueError):
         pose_targets_mm_deg("450, -30, 400")
     with pytest.raises(ValueError):
         command_payload("pulsa_movl", (10, 450, -30, 400, -90, 0, 400))
+    with pytest.raises(ValueError):
+        command_payload("pulsa_movj", (10, 450, -30, 400, -90, 0, 400))
 
     app = QApplication.instance() or QApplication([])
     calls = []
@@ -919,7 +928,7 @@ def test_pulsa_pose_line_sends_movl_in_mm_and_degrees():
             return True
 
         def ready(self, key):
-            return key == "pulsa_movl"
+            return key in ("pulsa_movl", "pulsa_movj")
 
         def arm_model(self):
             return "dobot_pulsa7"
@@ -934,12 +943,20 @@ def test_pulsa_pose_line_sends_movl_in_mm_and_degrees():
     panel.show()
     app.processEvents()
     assert panel.buttons["pulsa_movl"].isVisible()
+    assert panel.pose_motion.currentData() == "pulsa_movl"
+    assert panel.pose_speed_label.text() == "MovL speed"
     panel.pose_line.setText("450, -30, 400, -90, 0, -90")
     QTest.mouseClick(panel.buttons["pulsa_movl"], Qt.LeftButton)
     assert calls == [("pulsa_movl", (10, *target))]
+    panel.pose_motion.setCurrentIndex(1)
+    app.processEvents()
+    assert panel.pose_motion.currentData() == "pulsa_movj"
+    assert panel.pose_speed_label.text() == "MovJ speed"
+    QTest.mouseClick(panel.buttons["pulsa_movl"], Qt.LeftButton)
+    assert calls[-1] == ("pulsa_movj", (10, *target))
     panel.pose_line.setText("1, 2")
     QTest.mouseClick(panel.buttons["pulsa_movl"], Qt.LeftButton)
-    assert len(calls) == 1
+    assert len(calls) == 2
     assert "six values" in panel.pose_note
     panel.close()
     panel.deleteLater()
@@ -1056,6 +1073,8 @@ def test_motion_panel_shows_only_the_configured_arm_model():
     assert panel.buttons["pulsa_drag"].text() == "Start drag"
     assert panel.buttons["pulsa_stop_drag"].text() == "Stop drag"
     assert panel.buttons["pulsa_movl"].text() == "Move to pose"
+    assert panel.pose_motion.currentText() == "MovL"
+    assert [panel.pose_motion.itemText(i) for i in range(panel.pose_motion.count())] == ["MovL", "MovJ"]
     backend.model = "future_arm"
     panel.refresh()
     assert not panel.joint_box.isVisible()
