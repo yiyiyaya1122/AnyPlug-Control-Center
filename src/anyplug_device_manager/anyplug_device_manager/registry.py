@@ -155,7 +155,8 @@ def command(role, profile):
         options = {"initial_reset": "false", "depth_module.depth_profile": "640x480x15",
                    "depth_module.color_profile": "640x480x15", "rgb_camera.color_profile": "640x480x15",
                    "wait_for_device_timeout": "10.", **config.get("driver_options", {})}
-        return ("ros2", "launch", "realsense2_camera", "rs_launch.py", f"camera_name:={role}",
+        return ("ros2", "launch", "realsense2_camera", "rs_launch.py",
+                f"camera_name:={role}", "camera_namespace:=/",
                 f"serial_no:=_{config['serial']}", "enable_color:=true",
                 f"enable_depth:={str(config['depth']).lower()}",
                 *(f"{key}:={value}" for key, value in options.items()))
