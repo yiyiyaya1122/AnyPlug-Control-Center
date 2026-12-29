@@ -223,6 +223,28 @@ def test_live_pages_use_ros_drivers_without_mock_controls(system):
     assert backend.profile.id == "all-in-one"
 
 
+def test_wrench_views_share_arm_feedback_and_clear_on_disconnect(system):
+    window, backend = system
+    overview = window.pages["Overview"]
+    assert overview.title.text() == "System Overview"
+    samples = [(1., (1., 2., 3., .1, .2, .3)), (1.1, (.1, .2, .3, 0., 0., 0.))]
+    backend.force_history["arm_main"] = samples
+    window.navigate("Overview")
+    assert overview.wrench.samples == tuple(samples)
+    window.navigate("Force / Torque")
+    page = window.pages["Force / Torque"]
+    assert page.selector.currentData() == "arm_main"
+    assert page.force.samples == page.torque.samples == tuple(samples)
+    assert page.source.text() == backend.arm_readback("arm_main").wrench_source
+    assert page.values.item(0, 1).text() == "0.100"
+    backend.health["arm_main"] = "Offline"
+    page.refresh()
+    assert not page.force.samples and not page.torque.samples
+    assert page.values.item(0, 1).text() == "N/A"
+    window.navigate("Overview")
+    assert not overview.wrench.samples
+
+
 def test_robot_state_copies_ordered_radians_degrees_and_flange(app, system):
     window, backend = system
     window.navigate("Robot")

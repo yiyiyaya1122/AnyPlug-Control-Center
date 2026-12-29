@@ -591,11 +591,24 @@ def test_pulsa_maintenance_and_flange_use_dobot_services(monkeypatch):
         wait(lambda: backend.arm_readback("arm_main").status == "running")
         running = backend.arm_readback("arm_main")
         assert running.mode == "unreported" and running.native_mode == "RobotMode 7" and not running.wrench
-        wrench_feed = {"TCP_force": [1., 2., 3., 4., 5., 6.]}
-        wait(lambda: backend.arm_readback("arm_main").wrench == (1., 2., 3., 4., 5., 6.))
-        assert backend.arm_readback("arm_main").wrench_source == "Joint-current estimate"
-        wrench_feed = {}
-        wait(lambda: not backend.arm_readback("arm_main").wrench)
+        estimate = {"TCP_force": [9.] * 6}
+        sensor = [1., -2., 3., .04, -.05, .06]
+        for invalid in (estimate, {}, {"SixForceOnline": 0, "SixForceValue": sensor},
+                        {"SixForceOnline": 1, "SixForceValue": [float("nan")] * 6},
+                        {"SixForceOnline": 1, "SixForceValue": sensor[:5]}):
+            wrench_feed = {**estimate, "SixForceOnline": 1, "SixForceValue": sensor}
+            wait(lambda: backend.arm_readback("arm_main").wrench == tuple(sensor))
+            assert backend.arm_readback("arm_main").wrench_source == "Six-axis sensor · raw"
+            wrench_feed = invalid
+            wait(lambda: not backend.arm_readback("arm_main").wrench)
+            assert not backend.force_history.get("arm_main")
+        wrench_feed = {"SixForceOnline": 1, "SixForceValue": [0.] * 6}
+        wait(lambda: backend.arm_readback("arm_main").wrench == (0.,) * 6)
+        assert backend.force_history["arm_main"][-1][1] == (0.,) * 6
+        backend.readbacks["dobot_wrench"] = (monotonic() - 2., (0.,) * 6)
+        backend.update_wrench_history()
+        assert not backend.force_history.get("arm_main")
+        assert not backend.arm_readback("arm_main").wrench
     finally:
         backend.close()
         executor.shutdown()

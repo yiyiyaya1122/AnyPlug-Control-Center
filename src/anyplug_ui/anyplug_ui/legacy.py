@@ -407,6 +407,7 @@ class LegacyBackend(Backend):
         self.pending = False
         self.stop_pending = False
         self.readbacks = {}
+        self.wrench_model = None
         self.camera_sources = camera_topics({})
         self.selected_stream = None
         self.latest_frame = None
@@ -616,7 +617,27 @@ class LegacyBackend(Backend):
                 self.state = "Idle"
         else:
             self.state = "Receiving" if any(status in ("Online", "Publishing") for status in self.health.values()) else "Waiting for ROS"
+        self.update_wrench_history()
         self.changed.emit()
+
+    def update_wrench_history(self):
+        # Both views use the same validated, live feedback as Robot State.
+        model = self.arm_model()
+        state = self.arm_readback(ARM)
+        if not state.wrench:
+            self.force_history.pop(ARM, None)
+            return
+        key = "dobot_wrench" if model == PULSA else "flexiv_wrench"
+        stamp = self.readbacks[key][0]
+        if model != self.wrench_model:
+            self.force_history.pop(ARM, None)
+            self.wrench_model = model
+        history = self.force_history.setdefault(ARM, deque(maxlen=150))
+        if history and stamp <= history[-1][0]:
+            return
+        while history and stamp - history[0][0] > 12.:
+            history.popleft()
+        history.append((stamp, state.wrench))
 
     def camera(self, role, stream):
         request = (role, stream) if role else None
@@ -716,7 +737,7 @@ class LegacyBackend(Backend):
             return ArmReadback("free_drive" if raw == 6 else "unreported",
                                PULSA_STATUS.get(raw, "unavailable"),
                                f"RobotMode {raw}" if raw is not None else "", wrench,
-                               "Joint-current estimate")
+                               "Six-axis sensor · raw")
 
         raw = (fresh(self.readbacks, "mode", now) or "").strip()
         cabinet = fresh(self.readbacks, "flexiv_cabinet", now, CABINET_LIFETIME)
@@ -941,7 +962,9 @@ class LegacyBackend(Backend):
                     record("dobot_mode", int(values["robot_mode"]))
                     refresh_pulsa_cabinet()
                     record("dobot_speed_scaling", values.get("speed_scaling"))
-                    record("dobot_wrench", wrench_values(values.get("TCP_force")))
+                    # TCP_force is estimated from joint currents, not the external sensor.
+                    wrench = wrench_values(values.get("SixForceValue")) if values.get("SixForceOnline") == 1 else ()
+                    record("dobot_wrench", wrench)
                     # The extended feedback layout omits the coordinate-system IDs.
                     default_frames = values.get("userCoordinate") == values.get("toolCoordinate") == 0
                     record("pulsa_feedback_flange", pulsa_pose_mm(values["tool_vector_actual"]) if default_frames else None)

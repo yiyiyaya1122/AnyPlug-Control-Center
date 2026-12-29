@@ -178,7 +178,7 @@ class Page(QWidget):
 
 
 class DevicePage(Page):
-    def __init__(self, backend, title, caption, kind):
+    def __init__(self, backend, title, caption, kind, *, manage=True):
         super().__init__(backend, title, caption)
         self.kind = kind
         self.selector = QComboBox()
@@ -193,7 +193,7 @@ class DevicePage(Page):
         titles = column(self.title, self.caption, spacing=2)
         device = column(row(label("Device", "caption"), self.selector, self.status), self.identity, spacing=3)
         self.layout_.insertLayout(0, row(titles, None, device))
-        if getattr(backend, "managed", False) and kind in ("arm", "tool", "camera"):
+        if manage and getattr(backend, "managed", False) and kind in ("arm", "tool", "camera"):
             from .managed import ManagedDevicePanel
 
             self.status.hide()
@@ -256,7 +256,7 @@ class Workflow(QWidget):
 
 class Overview(Page):
     def __init__(self, backend, models, navigate, expand):
-        super().__init__(backend, "System overview", "Workcell visualization, device health and cycle execution")
+        super().__init__(backend, "System Overview", "Workcell visualization, device health and cycle execution")
         self.navigate = navigate
         self.scene = RobotScene(models, station=True)
         self.wrist, self.global_camera = CameraPreview(), CameraPreview()
@@ -353,7 +353,7 @@ class Overview(Page):
                 preview.present_live(camera, "RGB", b.camera(role, "RGB"))
             else:
                 preview.present(camera, "RGB")
-        source = next((h for h in b.force_history.values() if h), ())
+        source = b.force_history.get(arm.role, ()) if arm and b.available(arm.role) else ()
         self.wrench.set_samples(source)
         self.metrics[0].setText("N/A")
         self.metrics[1].setText("N/A")
@@ -1216,7 +1216,8 @@ class Cameras(DevicePage):
 
 class Force(DevicePage):
     def __init__(self, backend):
-        super().__init__(backend, "Force / Torque", "Monitor six-axis data by source and reference frame", "force")
+        super().__init__(backend, "Force / Torque", "Monitor live six-axis feedback from the selected robot",
+                         "arm", manage=False)
         self.force, self.torque = WrenchPlot(), WrenchPlot(torque=True)
         self.values = table(("Axis", "Latest", "Unit"))
         self.source = label("", "muted", wrap=True)
@@ -1238,8 +1239,8 @@ class Force(DevicePage):
     def refresh(self):
         super().refresh()
         d, b = self.device(), self.backend
-        self.source.setText("Source and frame unavailable")
         history = b.force_history.get(d.role, ()) if d and b.available(d.role) else ()
+        self.source.setText(b.arm_readback(d.role).wrench_source if history else "Waiting for six-axis feedback")
         if self.isVisible():
             for plot in self.fields:
                 plot.set_samples(history)

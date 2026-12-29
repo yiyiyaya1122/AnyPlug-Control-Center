@@ -1,5 +1,9 @@
 #include <dobot_bringup/cr_robot_ros2.h>
 #include <sensor_msgs/msg/joint_state.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
 
 CRRobotRos2::CRRobotRos2() : rclcpp::Node("dobot_bringup_ros2"){};
 
@@ -314,6 +318,16 @@ void CRRobotRos2::pubFeedBackInfo()
             root["robot_mode"] = realTimeData->robot_mode;
             root["controller_timer"] = realTimeData->controller_timer;
             root["test_value"] = realTimeData->test_value;
+            // PULSA 1680-byte feedback shares these V4 sensor offsets.
+            static_assert(offsetof(RealTimeData, SixForceOnline) == 1037);
+            static_assert(offsetof(RealTimeData, SixForceValue) == 1304);
+            root["SixForceOnline"] = static_cast<int>(realTimeData->SixForceOnline);
+            const auto& wrench = realTimeData->SixForceValue;
+            if (realTimeData->SixForceOnline == 1 &&
+                std::all_of(std::begin(wrench), std::end(wrench), [](double v) { return std::isfinite(v); }))
+            {
+                root["SixForceValue"] = wrench;
+            }
             // Offset 64 is inside the V4 header already copied from the 1680-byte PULSA frame.
             root["speed_scaling"] = realTimeData->speed_scaling;
             for (std::size_t i = 0; i < 6; ++i)
