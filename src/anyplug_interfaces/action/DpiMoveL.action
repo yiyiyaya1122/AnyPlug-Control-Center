@@ -1,0 +1,13 @@
+string session_id
+uint8 stage
+float64[6] target_pose
+int32 speed
+int32 acceleration
+int32 user
+int32 tool
+---
+bool success
+string message
+bool physical_success_verified
+---
+DpiStatus status

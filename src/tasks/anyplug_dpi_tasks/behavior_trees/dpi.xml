@@ -1,0 +1,35 @@
+<root BTCPP_format="4" main_tree_to_execute="DPI_Main">
+  <BehaviorTree ID="DPI_Main">
+    <Sequence name="DPI simulation">
+      <SubTree ID="DPI_S1"/>
+      <SubTree ID="DPI_S2"/>
+      <SubTree ID="DPI_S3"/>
+    </Sequence>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_S1">
+    <ExecuteDpiStage stage="1"/>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_S2">
+    <ExecuteDpiStage stage="2"/>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_S3">
+    <ExecuteDpiStage stage="3"/>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_StartPose">
+    <MoveL name="移动至起始位"
+           target_pose="514.2943;-43.9915;530.3332;-90.0049;0.0005;-90.0004"
+           speed="10" acceleration="5" user="0" tool="0"/>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_S1_Live">
+    <Sequence>
+      <SubTree ID="DPI_StartPose"/>
+      <ExecuteDpiStage stage="1" live="true"/>
+    </Sequence>
+  </BehaviorTree>
+  <BehaviorTree ID="DPI_S2_Live">
+    <Sequence>
+      <SubTree ID="DPI_StartPose"/>
+      <ExecuteDpiStage stage="2" live="true"/>
+    </Sequence>
+  </BehaviorTree>
+</root>

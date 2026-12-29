@@ -1,0 +1,12 @@
+task_server:
+  ros__parameters:
+    action_name: task_action_server
+    default_tree: Main
+    task_ids: [Main, DPI_Main, DPI_S1, DPI_S2, DPI_S3, DPI_S1_Live, DPI_S2_Live]
+    tick_frequency: 30.0
+    plugins:
+      - anyplug_tasks/bt_plugins
+      - anyplug_dpi_tasks/bt_plugins
+    behavior_trees:
+      - anyplug_tasks/behavior_trees
+      - anyplug_dpi_tasks/behavior_trees

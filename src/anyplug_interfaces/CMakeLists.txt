@@ -8,6 +8,10 @@ find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/DoTask.action"
+  "action/ExecuteDpiStage.action"
+  "action/DpiMoveL.action"
+  "msg/DpiStatus.msg"
+  "msg/SocketTargetObservation.msg"
   "action/rgi/RgiCommand.action"
   "msg/DeviceStatus.msg"
   "msg/TaskCatalog.msg"

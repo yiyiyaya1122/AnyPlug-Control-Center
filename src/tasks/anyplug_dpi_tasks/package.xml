@@ -1,0 +1,15 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>anyplug_dpi_tasks</name>
+  <version>0.1.0</version>
+  <description>DPI stage action client and behavior trees.</description>
+  <maintainer email="maintainers@example.invalid">AnyPlug</maintainer>
+  <license>LicenseRef-Unspecified</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>anyplug_interfaces</depend>
+  <depend>behaviortree_cpp</depend>
+  <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
+  <depend>rclcpp_action</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

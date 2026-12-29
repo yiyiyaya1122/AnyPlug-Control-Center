@@ -2,7 +2,7 @@
 <package format="3">
   <name>anyplug_tasks</name>
   <version>0.1.0</version>
-  <description>AnyPlug behavior tree task server.</description>
+  <description>Behavior tree task server for AnyPlug workcells.</description>
   <maintainer email="maintainers@example.invalid">AnyPlug</maintainer>
   <license>LicenseRef-Unspecified</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
@@ -11,6 +11,8 @@
   <depend>behaviortree_cpp</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_action</depend>
+  <exec_depend>anyplug_control</exec_depend>
+  <exec_depend>anyplug_dpi_tasks</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <export><build_type>ament_cmake</build_type></export>

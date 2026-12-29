@@ -1294,7 +1294,20 @@ class TaskPanel(QWidget):
         task_id = self.selector.currentData()
         if task_id is None or not self.backend.task_ready():
             return
-        if confirm(self, "Confirm task start", f"Start {task_id}? Confirm the workcell is ready."):
+        prompt = f"Start {self.selector.currentText()}?"
+        if task_id in ("DPI_S1_Live", "DPI_S2_Live"):
+            prompt += ("\nFirst move: MovL to the configured S1 start pose (User 0 / Tool 0)."
+                       "\nConfirm the plug is disengaged and the full straight path is clear.")
+        if task_id == "DPI_S2_Live":
+            prompt += ("\nReal motion: S1 approach, fine alignment and up to 1.5 mm nominal PE entry."
+                       "\nStop and secure the conveyor before entry. Verify the grip, Tool 0,"
+                       " socket orientation, clear workspace and hardware stop."
+                       "\nNo force verification or automatic withdrawal.")
+        elif task_id == "DPI_S1_Live":
+            prompt += "\nReal PULSA 7 motion. Verify the tool, target, clear workspace and stop device."
+        elif not task_id.startswith("DPI_"):
+            prompt += " Confirm the workcell is ready."
+        if confirm(self, "Confirm task start", prompt):
             self.backend.start_task(task_id)
 
     def refresh(self):
@@ -1306,7 +1319,15 @@ class TaskPanel(QWidget):
             self.selector.blockSignals(True)
             self.selector.clear()
             for task_id in catalog:
-                self.selector.addItem(task_id, task_id)
+                labels = {
+                    "DPI_Main": "DPI Main · S1 → S2 → S3 [SIM]",
+                    "DPI_S1": "DPI-S1 · Tracking & coarse approach [SIM]",
+                    "DPI_S2": "DPI-S2 · Alignment & shallow entry [SIM]",
+                    "DPI_S3": "DPI-S3 · Full insertion [SIM]",
+                    "DPI_S2_Live": "DPI-S2 · S1 + shallow entry [LIVE MOTION]",
+                    "DPI_S1_Live": "DPI-S1 · PULSA 7 [LIVE MOTION]",
+                }
+                self.selector.addItem(labels.get(task_id, task_id), task_id)
             index = self.selector.findData(previous)
             if index >= 0:
                 self.selector.setCurrentIndex(index)

@@ -1,0 +1,10 @@
+std_msgs/Header header
+string session_id
+uint8 stage
+string state
+bool simulation
+bool active
+float64 lateral_error_mm
+float64 gap_mm
+bool physical_success_verified
+string detail

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4" project_name="AnyPlugDPI">
+    <include path="dpi.xml"/>
+    <!-- Description of Node Models (used by Groot) -->
+    <TreeNodesModel>
+        <Action ID="ExecuteDpiStage" editable="true">
+            <input_port name="stage" type="int">DPI stage index: 1 (approach), 2 (align &amp; shallow entry), 3 (full insertion)</input_port>
+            <input_port name="live" default="false" type="bool">Hardware S1 or S2</input_port>
+        </Action>
+        <Action ID="MoveL" editable="true">
+            <input_port name="target_pose" type="std::string">Target flange pose X;Y;Z;Rx;Ry;Rz (mm, deg)</input_port>
+            <input_port name="speed" default="10" type="int">Linear speed 1..20 mm/s</input_port>
+            <input_port name="acceleration" default="5" type="int">Linear acceleration 1..100</input_port>
+            <input_port name="user" default="0" type="int">User frame ID (must be 0)</input_port>
+            <input_port name="tool" default="0" type="int">Tool frame ID (must be 0)</input_port>
+        </Action>
+    </TreeNodesModel>
+</root>

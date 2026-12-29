@@ -2,7 +2,8 @@ from pathlib import Path
 
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, LogInfo, OpaqueFunction
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.actions import IncludeLaunchDescription, DeclareLaunchArgument, LogInfo, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -30,8 +31,8 @@ def start(context):
                 raise
             nodes.append(LogInfo(msg="anyplug_tasks is unavailable, skipping the task server."))
         else:
-            nodes.append(Node(package="anyplug_tasks", executable="task_server",
-                              parameters=[str(share / "config" / "task_server.yaml")], output="screen"))
+            nodes.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(
+                str(share / "launch" / "task_server.launch.py"))))
     return nodes
 
 

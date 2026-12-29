@@ -153,6 +153,15 @@ private:
 
     try {
       auto blackboard = BT::Blackboard::create();
+      std::string session;
+      for (auto byte : goal_handle->get_goal_id()) {
+        session += "0123456789abcdef"[byte >> 4];
+        session += "0123456789abcdef"[byte & 15];
+      }
+      blackboard->set("session_id", session);
+      blackboard->set("ros_node", static_cast<rclcpp::Node *>(this));
+      blackboard->set("step_index", -1);
+      blackboard->set("step_message", tree_name);
       blackboard->set("robot_id", goal->robot_id);
       blackboard->set("task_uuid", goal->task_uuid);
       blackboard->set("type", goal->type);
@@ -169,8 +178,8 @@ private:
         status = tree.tickOnce();
         auto feedback = std::make_shared<DoTask::Feedback>();
         feedback->robot_id = goal->robot_id;
-        feedback->step_index = -1;
-        feedback->message = tree_name;
+        feedback->step_index = blackboard->get<int>("step_index");
+        feedback->message = blackboard->get<std::string>("step_message");
         goal_handle->publish_feedback(feedback);
         if (status == BT::NodeStatus::RUNNING)
           std::this_thread::sleep_for(period);
@@ -182,15 +191,18 @@ private:
       if (!rclcpp::ok()) return;
       if (goal_handle->is_canceling()) {
         result->message = "canceled";
+        (void)blackboard->get("task_result", result->message);
         publish_status(0, tree_name);
         goal_handle->canceled(result);
       } else if (status == BT::NodeStatus::SUCCESS) {
         result->success = true;
         result->message = "success";
+        (void)blackboard->get("task_result", result->message);
         publish_status(2, tree_name);
         goal_handle->succeed(result);
       } else {
         result->message = "failure";
+        (void)blackboard->get("task_result", result->message);
         publish_status(3, tree_name);
         goal_handle->abort(result);
       }
