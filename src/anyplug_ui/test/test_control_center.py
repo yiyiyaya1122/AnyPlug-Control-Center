@@ -347,3 +347,21 @@ def test_robot_configure_lists_pulsa_and_dialog_text_is_light_on_dark(app):
     dialog.close()
     dialog.deleteLater()
     app.processEvents()
+
+
+def test_dpi_live_and_failure_snapshot(app):
+    from time import monotonic
+    from anyplug_ui.pages import TaskPanel
+    b = StationBackend()
+    b.task_catalog = lambda: ["DPI_S1_Live", "Main"]
+    b.incoming = {"dpi_status": (monotonic(), (1, True, "following", "Valid frames 8/9"))}
+    panel = TaskPanel(b)
+    assert "Valid frames 8/9" in panel.dpi_info.text()
+    b.incoming["dpi_status"] = (monotonic(), (1, False, "FAILED", "OBSERVATION_TIMEOUT"))
+    panel.refresh()
+    assert "Last run" in panel.dpi_info.text() and "OBSERVATION_TIMEOUT" in panel.dpi_info.text()
+    b.incoming["dpi_status"] = (monotonic()-2., b.incoming["dpi_status"][1])
+    panel.refresh()
+    assert "No recent status" in panel.dpi_info.text()
+    panel.selector.setCurrentIndex(1)
+    assert panel.dpi_info.isHidden()

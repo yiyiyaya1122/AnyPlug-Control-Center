@@ -9,7 +9,7 @@ from .widgets import CardDialog, alert, confirm, label, row, set_chip, show_deta
 
 
 TONES = {
-    "Ready": "good", "Starting": "warn", "Stopping": "warn", "Restarting": "warn",
+    "Device Manager Conflict": "bad", "Ready": "good", "Starting": "warn", "Stopping": "warn", "Restarting": "warn",
     "Failed": "bad", "Fault": "warn", "External": "cyan",
 }
 
@@ -122,7 +122,8 @@ class ManagedDevicePanel(QWidget):
             return
         backend, device = self.backend, self.device()
         found = bool(device and backend.manager_connected())
-        state = device["state"] if found else "Manager unavailable"
+        conflict = getattr(backend, "manager_conflict", False)
+        state = "Device Manager Conflict" if conflict else device["state"] if found else "Manager unavailable"
         set_chip(self.state, state, TONES.get(state, ""))
         running = bool(found and device["managed"])
         disconnected = bool(found and device.get("stop_requires_confirmation"))
@@ -147,6 +148,8 @@ class ManagedDevicePanel(QWidget):
             if device["age_ms"] is not None:
                 detail += f" · Feedback age {device['age_ms']} ms"
             self.detail.setText(detail)
+        elif conflict:
+            self.detail.setText("Multiple managers detected. Keep only one Device Manager in this ROS domain.")
         else:
             self.detail.setText("Start the background Device Manager to configure drivers here.")
 

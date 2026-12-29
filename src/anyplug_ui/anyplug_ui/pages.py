@@ -1280,12 +1280,16 @@ class TaskPanel(QWidget):
         self.catalog = None
         self.selector = QComboBox()
         self.info = label("", "muted", wrap=True)
+        self.info.setTextFormat(Qt.PlainText)
+        self.dpi_info = label("", "muted", wrap=True)
+        self.dpi_info.setTextFormat(Qt.PlainText)
+        self.dpi_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.run = action("Start task", self.start, "primary")
         self.cancel = action("Cancel task", backend.cancel_task, "stop")
         selection = wrap(column(label("Behavior tree", "caption"), self.selector,
                                 row(self.run, self.cancel, None), None))
         self.setLayout(column(split(Qt.Horizontal, panel("Task selection", selection),
-                                    panel("Execution", wrap(column(self.info, None))), sizes=[320, 620])))
+                                    panel("Execution", wrap(column(self.info, self.dpi_info, None))), sizes=[320, 620])))
         self.selector.currentIndexChanged.connect(self.refresh)
         backend.changed.connect(self.refresh)
         self.refresh()
@@ -1296,8 +1300,8 @@ class TaskPanel(QWidget):
             return
         prompt = f"Start {self.selector.currentText()}?"
         if task_id in ("DPI_S1_Live", "DPI_S2_Live"):
-            prompt += ("\nFirst move: MovL to the configured S1 start pose (User 0 / Tool 0)."
-                       "\nConfirm the plug is disengaged and the full straight path is clear.")
+            prompt += ("\nThe configured S1 start move can run BEFORE socket detection (User 0 / Tool 0)."
+                       "\nConfirm the plug is disengaged and the entire configured arm path is clear, including joint motion.")
         if task_id == "DPI_S2_Live":
             prompt += ("\nReal motion: S1 approach, fine alignment and up to 1.5 mm nominal PE entry."
                        "\nStop and secure the conveyor before entry. Verify the grip, Tool 0,"
@@ -1347,6 +1351,20 @@ class TaskPanel(QWidget):
         else:
             detail = b.task_message or ("Ready" if b.task_ready() else "Waiting for the task server to become idle")
         self.info.setText(detail)
+        live_id = self.selector.currentData()
+        live = live_id in ("DPI_S1_Live", "DPI_S2_Live")
+        self.dpi_info.setVisible(live)
+        if live:
+            sample = getattr(b, "incoming", {}).get("dpi_status")
+            if not sample or monotonic() - sample[0] > 1.:
+                self.dpi_info.setText("DPI controller · No recent status")
+            else:
+                stage, active, state, report = sample[1]
+                heading = "Live" if active else "Last run"
+                text = f"{heading} · DPI-S{stage} · {state}" if stage else "DPI controller · Idle"
+                if report and report not in detail:
+                    text += "\n" + report
+                self.dpi_info.setText(text)
 
 
 class Tasks(Page):
@@ -1477,6 +1495,8 @@ class Settings(Page):
         self.manager_notice.setText("Waiting for Device Manager status or service. Check ./help/start.sh and the ROS domain."
                                     if not connected else "Device Manager connected · request in progress"
                                     if b.manager_busy else "Device Manager connected")
+        if getattr(b, "manager_conflict", False):
+            self.manager_notice.setText("Device Manager Conflict · Multiple managers detected in this ROS domain.")
         self.mode.setText("Driver lifecycle is handled by the background Device Manager.")
 
     def machine_import_reply(self, role, operation, accepted, message):

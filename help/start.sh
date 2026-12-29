@@ -17,6 +17,13 @@ Examples:
   ./help/start.sh
   ./help/start.sh auto_start:=false
   ./help/start.sh tasks:=false
+  ./help/start.sh auto_start:=false dpi:=s1
+  ./help/start.sh dpi:=s2
+  ./help/start.sh dpi:=off
+
+  dpi:=auto (default) reads <machine stem>.dpi.yaml beside the machine YAML.
+  Live DPI requires tasks and controls. The dpi_live pane never auto-restarts.
+  Perception is launched separately. Starting DPI does not submit a task.
   ./help/start.sh machine_yaml:=$HOME/.ros/plugconfig/anyplug.machine.yaml
 
 Environment:
@@ -118,7 +125,7 @@ load_session_environment() {
 }
 
 start_all() {
-    local machine_yaml="${ANYPLUG_MACHINE_YAML:-}" auto_start=true controls=true tasks=auto
+    local machine_yaml="${ANYPLUG_MACHINE_YAML:-}" auto_start=true controls=true tasks=auto dpi=auto
     local state_dir="$HOME/.config/anyplug-control" value argument
     for argument in "$@"; do
         value="${argument#*=}"
@@ -126,6 +133,7 @@ start_all() {
             machine_yaml:=*) machine_yaml="$value" ;;
             auto_start:=*) auto_start="${value,,}" ;;
             controls:=*) controls="${value,,}" ;;
+            dpi:=*) dpi="${value,,}" ;;
             tasks:=*) tasks="${value,,}" ;;
             state_dir:=*) state_dir="$(realpath -m -- "$value")" ;;
             *) fail "Unknown startup argument '$argument'. See --help." ;;
@@ -135,10 +143,15 @@ start_all() {
     [[ "$controls" == true || "$controls" == false ]] || fail "controls must be true or false"
     [[ "$tasks" == auto || "$tasks" == true || "$tasks" == false ]] ||
         fail "tasks must be auto, true or false"
+    case "$dpi" in auto|off|s1|s2) ;; *) fail "dpi must be auto, off, s1 or s2" ;; esac
     session_exists && fail "Session $session already exists. Use status or attach."
     machine_yaml="$(machine_file "$machine_yaml")"
     export ANYPLUG_MACHINE_YAML="$machine_yaml"
 
+    # Site-local ROS settings are shared with the independent perception launcher.
+    if [[ -r "$HOME/.ros/plugconfig/anyplug.ros.env" ]]; then
+        source "$HOME/.ros/plugconfig/anyplug.ros.env"
+    fi
     local override_domain="${ROS_DOMAIN_ID:-}" domain variable
     for variable in ANYPLUG_ROS_SETUP ANYPLUG_LEGACY_SETUP ANYPLUG_DDS_ENV; do
         if [[ -n "${!variable:-}" ]]; then
@@ -177,6 +190,21 @@ PY
         fi
     fi
 
+    local dpi_args=() dpi_lines
+    if ((${#task_server[@]})) && [[ "$dpi" != off ]]; then
+        dpi_lines="$(python3 "$script_dir/dpi_launch_args.py" "$machine_yaml" "$dpi")" || exit 1
+        if [[ -n "$dpi_lines" ]]; then
+            mapfile -t dpi_args <<< "$dpi_lines"
+            [[ -x "$workspace_dir/install/anyplug_control/lib/anyplug_control/dpi_control_node" ]] ||
+                fail "Build anyplug_control or use dpi:=off."
+            if pgrep -f '(^|[ /])dpi_control_node[[:space:]].*--mode(=|[[:space:]])' >/dev/null; then
+                fail "A live DPI controller is already running. Stop it first or use dpi:=off."
+            fi
+        fi
+    elif [[ "$dpi" == s1 || "$dpi" == s2 ]]; then
+        fail "Live DPI requires controls and the Task Server."
+    fi
+
     local env_args=() pane entry
     local -A exported=()
     while IFS= read -r variable; do
@@ -203,6 +231,15 @@ PY
     if ((${#task_server[@]})); then
         pane="$(tmux new-window -d -P -F '#{pane_id}' -t "$target:" -n task_server sleep infinity)"
         initialize_pane "$pane" "${task_server[@]}"
+    fi
+    if ((${#dpi_args[@]})); then
+        # A controller fault must remain visible until an operator intervenes.
+        pane="$(tmux new-window -d -P -F '#{pane_id}' -t "$target:" -n dpi_live -c "$workspace_dir" sleep infinity)"
+        tmux set-option -w -t "$pane" remain-on-exit on
+        tmux respawn-pane -k -t "$pane" -c "$workspace_dir" bash -c \
+            'source "$1" || exit; shift; exec "$@"' anyplug "$script_dir/session_env.sh" \
+            "$workspace_dir/install/anyplug_control/lib/anyplug_control/dpi_control_node" "${dpi_args[@]}"
+        printf 'DPI controller requested (%s). Start perception separately.\n' "${dpi_args[1]}"
     fi
     printf 'tmux session %s started (ROS_DOMAIN_ID=%s). Device readiness is shown in Control Center.\n' \
         "$session" "$ROS_DOMAIN_ID"

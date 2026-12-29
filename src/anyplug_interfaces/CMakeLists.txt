@@ -9,9 +9,12 @@ find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/DoTask.action"
   "action/ExecuteDpiStage.action"
+  "action/ExecuteDpiStep.action"
   "action/DpiMoveL.action"
+  "action/DpiStartMove.action"
   "msg/DpiStatus.msg"
   "msg/SocketTargetObservation.msg"
+  "msg/IbvsFeatureObservation.msg"
   "action/rgi/RgiCommand.action"
   "msg/DeviceStatus.msg"
   "msg/TaskCatalog.msg"

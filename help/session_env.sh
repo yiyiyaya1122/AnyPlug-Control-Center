@@ -35,6 +35,10 @@ if [[ -n "${ANYPLUG_DDS_ENV:-}" ]]; then
     fi
     source "$ANYPLUG_DDS_ENV" || return
 fi
+# Site-local ROS settings are shared with the independent perception launcher.
+if [[ -r "$HOME/.ros/plugconfig/anyplug.ros.env" ]]; then
+    source "$HOME/.ros/plugconfig/anyplug.ros.env"
+fi
 if [[ -n "${ANYPLUG_ROS_DOMAIN_ID:-}" ]]; then
     export ROS_DOMAIN_ID="$ANYPLUG_ROS_DOMAIN_ID"
 fi

@@ -387,6 +387,7 @@ class LegacyBackend(Backend):
         self.mode = "MANAGED" if managed else "LEGACY · CONTROL" if controls else "LEGACY · PREVIEW"
         self.manager_snapshot = {}
         self.manager_time = None
+        self.manager_conflict = False
         self.manager_request = deque(maxlen=1)
         self.manager_results = deque(maxlen=8)
         self.manager_busy = False
@@ -599,7 +600,9 @@ class LegacyBackend(Backend):
             self.health[role] = "Online" if frame_fresh and self.selected_stream[0] == role else "Publishing" if sources else "Offline"
         if self.managed:
             states = {d["state"] for d in self.manager_snapshot.get("devices", [])}
-            if not self.manager_connected():
+            if self.manager_conflict:
+                self.state = "Device Manager Conflict"
+            elif not self.manager_connected():
                 self.state = "Manager unavailable"
             elif states & {"Fault", "Failed"}:
                 self.state = "Fault"
@@ -622,7 +625,7 @@ class LegacyBackend(Backend):
         return frame[2] if frame and request == frame[0] and monotonic() - frame[1] < 2 else None
 
     def manager_connected(self):
-        return bool(self.manager_time is not None and monotonic() - self.manager_time < 3.)
+        return bool(not self.manager_conflict and self.manager_time is not None and monotonic() - self.manager_time < 3.)
 
     def managed_device(self, role):
         return next((d for d in self.manager_snapshot.get("devices", []) if d["id"] == role), None)
@@ -742,7 +745,7 @@ class LegacyBackend(Backend):
         return item[1] if self.task_available() and item else ()
 
     def task_ready(self):
-        return (self.controls and self.task_available() and self.task_status == "idle"
+        return (self.controls and not self.manager_conflict and self.task_available() and self.task_status == "idle"
                 and not self.task_active and not self.pending and not self.stop_pending)
 
     def start_task(self, task_id):
@@ -957,6 +960,8 @@ class LegacyBackend(Backend):
                                          goal.status not in TERMINAL_GOALS for goal in m.status_list) else "idle"),
                                      task_qos)
             from anyplug_interfaces.msg import TaskStatus
+            subscribe("dpi_status", "anyplug_interfaces/msg/DpiStatus", "/dpi/live/status",
+                      lambda m: (m.stage, m.active, m.state, m.detail))
             node.create_subscription(TaskStatus, TASK_STATE,
                                      lambda m: record("task_server_state", "idle" if m.task_status in (0, 2, 3)
                                                       else "busy"), task_qos)
@@ -1016,12 +1021,26 @@ class LegacyBackend(Backend):
 
                 from anyplug_interfaces.srv import ManageDevice
                 manager_client = node.create_client(ManageDevice, "/anyplug/device_manager/manage")
+                status_topic = "/anyplug/device_manager/status"
+
+                def manager_blocked():
+                    if node.count_publishers(status_topic) > 1:
+                        self.manager_conflict = True
+                    return self.manager_conflict
+
                 def receive_manager(message):
                     try:
-                        record("manager", json.loads(message.data))
+                        snapshot = json.loads(message.data)
+                        # Freeze the last good inventory. Recover only on a fresh
+                        # snapshot from a single publisher after discovery settles.
+                        if node.count_publishers(status_topic) != 1 or snapshot.get("manager_conflict"):
+                            self.manager_conflict = True
+                            return
+                        record("manager", snapshot)
+                        self.manager_conflict = False
                     except ValueError as error:
                         record("error", str(error))
-                node.create_subscription(String, "/anyplug/device_manager/status", receive_manager,
+                node.create_subscription(String, status_topic, receive_manager,
                                          QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
             clients = {}
             rgi_stop_pub = node.create_publisher(Int32MultiArray, RGI_CMD, 1) if self.controls else None
@@ -1039,7 +1058,9 @@ class LegacyBackend(Backend):
                     except IndexError:
                         pass
                     else:
-                        if manager_client.service_is_ready():
+                        if manager_blocked():
+                            self.manager_results.append((sequence, role, op, False, "Device Manager Conflict"))
+                        elif manager_client.service_is_ready():
                             request = ManageDevice.Request(device_id=role, operation=op, model=model,
                                                            configuration_json=config if op == "import" else json.dumps(config))
                             def received(future, ticket=sequence, selected=role, operation=op):
@@ -1059,6 +1080,8 @@ class LegacyBackend(Backend):
                     else:
                         if self.task_cancel.is_set():
                             task_finished("Canceled before submission")
+                        elif manager_blocked():
+                            task_finished("Device Manager Conflict")
                         elif (task_client.server_is_ready() and not self.pending and not self.stop_pending
                               and ros_task_status() == "idle"):
                             request = DoTask.Goal(task_uuid=str(uuid4()))
@@ -1073,6 +1096,8 @@ class LegacyBackend(Backend):
                             self.task_cancel.clear()
                             cancel_client.call_async(CancelGoal.Request())
                 if now >= graph_due:
+                    if self.managed:
+                        manager_blocked()
                     if task_client is not None:
                         available_task_server = task_client.server_is_ready()
                         record("task_available", available_task_server)
@@ -1161,7 +1186,7 @@ class LegacyBackend(Backend):
                 item = self.incoming.get("manager")
                 role = TOOL if key in ("rgi", "tool_init", "tool_clear") else ARM
                 managed_ok = not self.managed or (
-                    item and monotonic() - item[0] < 3. and any(
+                    not manager_blocked() and item and monotonic() - item[0] < 3. and any(
                         d["id"] == role and d["state"] in ("Ready", "External")
                         for d in item[1].get("devices", []))
                 )

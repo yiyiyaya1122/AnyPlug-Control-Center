@@ -239,6 +239,7 @@ class InsertionConfig:
     max_observation_age_s: float = 0.40
     max_prediction_s: float = 0.12
     alignment_hold_s: float = 0.25
+    fine_tolerance_m: float = 0.0006
     metric_tolerance_m: float = 0.0015
     kp_s: float = 2.0
     max_xy_speed_m_s: float = 0.025
@@ -269,7 +270,12 @@ class InsertionConfig:
 class GroundPinInsertion:
     """Fixed-attitude PBVS ground-pin insertion controller accepting any Base-frame target."""
 
-    def __init__(self, config: InsertionConfig, reference_tool: np.ndarray, tip_in_tool_m: np.ndarray):
+    def __init__(self, config: InsertionConfig, reference_tool: np.ndarray, tip_in_tool_m: np.ndarray,
+                 *, y_reference="initial", y_offset_mm=0.):
+        if y_reference not in ("initial", "flange", "tip") or not np.isfinite(y_offset_mm):
+            raise ValueError("Invalid Y reference or offset")
+        self.y_reference = y_reference
+        self.y_offset_m = y_offset_mm / 1000.
         config.validate()
         self.cfg = config
         self.reference_tool = rigid(reference_tool)
@@ -331,9 +337,17 @@ class GroundPinInsertion:
         self.depth_since = self.aligned_since = None
         self.entry_frames = 0
         self.entry_frame = None
+        # Signed offset is relative to the socket in Base Y. ServoP controls the flange.
+        offset = self.y_offset_m
+        if self.y_reference == "initial":
+            offset = tool[1, 3] - float(obs.socket_base[1])
+        elif self.y_reference == "tip":
+            offset -= float((tool[:3, :3] @ self.tip_in_tool_m)[1])
+        if not self.minimum[1] <= float(obs.socket_base[1]) + offset <= self.maximum[1]:
+            raise ValueError("Y follow target outside taught workspace")
         self.follower = SingleAxisYFollower(
             tool[1, 3],
-            tool[1, 3] - float(obs.socket_base[1]),
+            offset,
             YFollowerConfig(
                 kp_s=self.cfg.kp_s,
                 max_speed_m_s=self.cfg.max_xy_speed_m_s,
@@ -398,6 +412,7 @@ class GroundPinInsertion:
             if shallow and self.stage in ("inserting", "inserted_following") and not entry_permitted:
                 raise ValueError("S2 station moved or stop could not be verified")
 
+            entry_ready = False
             rates = np.zeros(3, dtype=float)
             lateral_error = target[[1, 2]] - tip_base[[1, 2]]
 
@@ -414,10 +429,10 @@ class GroundPinInsertion:
                         and now - self.phase_started >= self.cfg.follow_seconds
                         and self.aligned_since is not None
                         and now - self.aligned_since >= self.cfg.alignment_hold_s):
-                    self.follower.y_offset_m = -float(tip_base[1] - tool[1, 3])
                     if self.cfg.stop_at == "follow":
                         self.transition("following_hold", now)
                     else:
+                        self.follower.y_offset_m = -float(tip_base[1] - tool[1, 3])
                         self.transition("pbvs_approach" if shallow else "coarse_approach", now)
             elif self.stage == "coarse_approach":
                 follow = self.follower.step(now, dt, float(tool[1, 3]))
@@ -435,7 +450,7 @@ class GroundPinInsertion:
                 rates[2] = self.cfg.kp_s * float(lateral_error[1])
                 if shallow:
                     aligned = bool(
-                        float(np.linalg.norm(lateral_error)) <= 0.0006
+                        float(np.linalg.norm(lateral_error)) <= self.cfg.fine_tolerance_m
                         and (obs.plane_rms_m is None or obs.plane_rms_m <= 0.002)
                         and (obs.entry_check_m is None or obs.entry_check_m <= 0.0008)
                     )
@@ -466,6 +481,7 @@ class GroundPinInsertion:
                         elif entry_permitted:
                             self.transition("inserting", now)
                         else:
+                            entry_ready = True
                             rates[0] = 0.0
                             self.velocity[0] = 0.0
                             self.command[0, 3] = tool[0, 3]
@@ -499,6 +515,7 @@ class GroundPinInsertion:
                 "command": self.command.copy(),
                 "gap_m": gap,
                 "lateral_norm_m": float(np.linalg.norm(lateral_error)),
+                "entry_ready": entry_ready,
                 "geometric_depth_reached": self.depth_reached,
                 "physical_success_verified": False,
             }

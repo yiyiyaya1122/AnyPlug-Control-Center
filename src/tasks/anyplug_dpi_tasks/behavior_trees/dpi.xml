@@ -1,4 +1,33 @@
-<root BTCPP_format="4" main_tree_to_execute="DPI_Main">
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4"
+      BTCPP_version="4.10"
+      main_tree_to_execute="DPI_Main">
+  <BehaviorTree ID="DPI_LiveApproach">
+    <Sequence>
+      <StartDpiSession/>
+      <SubTree ID="DPI_StartPose"/>
+      <WaitSocketVisible duration_s="5"/>
+      <DynamicFollow y_reference="flange"
+                     y_offset_mm="0"
+                     duration_s="1.5"
+                     speed_mm_s="50"/>
+      <PBVSApproach gap_mm="15"
+                    speed_mm_s="16"/>
+    </Sequence>
+  </BehaviorTree>
+
+  <BehaviorTree ID="DPI_LiveEntry">
+    <Sequence>
+      <AcquireNearLock/>
+      <FineAlignment tolerance_mm="0.6"
+                     gap_mm="12"
+                     speed_mm_s="16"/>
+      <WaitSocketStationary/>
+      <ShallowInsertion depth_mm="1.5"
+                        speed_mm_s="4"/>
+    </Sequence>
+  </BehaviorTree>
+
   <BehaviorTree ID="DPI_Main">
     <Sequence name="DPI simulation">
       <SubTree ID="DPI_S1"/>
@@ -6,30 +35,184 @@
       <SubTree ID="DPI_S3"/>
     </Sequence>
   </BehaviorTree>
+
   <BehaviorTree ID="DPI_S1">
     <ExecuteDpiStage stage="1"/>
   </BehaviorTree>
+
+  <BehaviorTree ID="DPI_S1_Live">
+    <Sequence>
+      <SubTree ID="DPI_LiveApproach"/>
+      <EndDpiSession/>
+    </Sequence>
+  </BehaviorTree>
+
   <BehaviorTree ID="DPI_S2">
     <ExecuteDpiStage stage="2"/>
   </BehaviorTree>
+
+  <BehaviorTree ID="DPI_S2_Live">
+    <Sequence>
+      <SubTree ID="DPI_LiveApproach"/>
+      <SubTree ID="DPI_LiveEntry"/>
+      <EndDpiSession/>
+    </Sequence>
+  </BehaviorTree>
+
+  <BehaviorTree ID="DPI_LiveFullInsert">
+    <Sequence>
+      <FullInsertion depth_mm="22"
+                     speed_mm_s="4"
+                     duration_s="0.5"/>
+    </Sequence>
+  </BehaviorTree>
+
   <BehaviorTree ID="DPI_S3">
     <ExecuteDpiStage stage="3"/>
   </BehaviorTree>
+
+  <BehaviorTree ID="DPI_S3_Live">
+    <Sequence>
+      <SubTree ID="DPI_LiveApproach"/>
+      <SubTree ID="DPI_LiveEntry"/>
+      <SubTree ID="DPI_LiveFullInsert"/>
+      <EndDpiSession/>
+    </Sequence>
+  </BehaviorTree>
+
   <BehaviorTree ID="DPI_StartPose">
-    <MoveL name="移动至起始位"
-           target_pose="514.2943;-43.9915;530.3332;-90.0049;0.0005;-90.0004"
-           speed="10" acceleration="5" user="0" tool="0"/>
+    <MoveJ name="移动至起始位"
+           target_pose="450,410,530,-90,0,-90"
+           velocity_percent="20"
+           acceleration_percent="10"
+           max_distance_mm="250"
+           max_rotation_deg="30"
+           user="0"
+           tool="0"/>
   </BehaviorTree>
-  <BehaviorTree ID="DPI_S1_Live">
-    <Sequence>
-      <SubTree ID="DPI_StartPose"/>
-      <ExecuteDpiStage stage="1" live="true"/>
-    </Sequence>
-  </BehaviorTree>
-  <BehaviorTree ID="DPI_S2_Live">
-    <Sequence>
-      <SubTree ID="DPI_StartPose"/>
-      <ExecuteDpiStage stage="2" live="true"/>
-    </Sequence>
-  </BehaviorTree>
+
+  <!-- Description of Node Models (used by Groot) -->
+  <TreeNodesModel>
+    <Action ID="AcquireNearLock"
+            editable="true"/>
+    <Action ID="DynamicFollow"
+            editable="true">
+      <input_port name="y_reference"
+                  default="flange"
+                  type="std::string">flange / tip / initial</input_port>
+      <input_port name="y_offset_mm"
+                  default="0"
+                  type="double">Base Y offset from socket (mm)</input_port>
+      <input_port name="duration_s"
+                  default="1.5"
+                  type="double">Follow time (0.25..20 s)</input_port>
+      <input_port name="speed_mm_s"
+                  default="25"
+                  type="double">Y follow speed limit (1..25 mm/s)</input_port>
+    </Action>
+    <Action ID="EndDpiSession"
+            editable="true"/>
+    <Action ID="ExecuteDpiStage"
+            editable="true">
+      <input_port name="stage"
+                  type="int">Simulation DPI stage index: 1, 2, or 3</input_port>
+    </Action>
+    <Action ID="FullInsertion"
+            editable="true">
+      <input_port name="depth_mm"
+                  default="12"
+                  type="double">Full insertion depth (2..18 mm)</input_port>
+      <input_port name="speed_mm_s"
+                  default="2"
+                  type="double">Insertion speed (0.5..5 mm/s)</input_port>
+      <input_port name="duration_s"
+                  default="0.5"
+                  type="double">Hold time at full depth (0.2..5 s)</input_port>
+    </Action>
+    <Action ID="FineAlignment"
+            editable="true">
+      <input_port name="tolerance_mm"
+                  default="0.6"
+                  type="double">Lateral tolerance (0.1..0.6 mm)</input_port>
+      <input_port name="gap_mm"
+                  default="3"
+                  type="double">Entry standoff gap (3..3.5 mm)</input_port>
+      <input_port name="speed_mm_s"
+                  default="8"
+                  type="double">Approach speed limit (1..8 mm/s)</input_port>
+    </Action>
+    <Action ID="MoveJ"
+            editable="true">
+      <input_port name="target_pose"
+                  type="std::string">UI Flange Pose copy: x,y,z,rx,ry,rz (mm, deg). Exclusive with target_joint</input_port>
+      <input_port name="target_joint"
+                  type="std::string">UI Joint Angles deg copy: j1,j2,j3,j4,j5,j6. Exclusive with target_pose</input_port>
+      <input_port name="velocity_percent"
+                  type="int">Joint speed percentage</input_port>
+      <input_port name="acceleration_percent"
+                  type="int">Joint acceleration percentage</input_port>
+      <input_port name="max_distance_mm"
+                  type="double">Pose displacement limit. Leave empty for target_joint</input_port>
+      <input_port name="max_rotation_deg"
+                  type="double">Pose rotation limit. Leave empty for target_joint</input_port>
+      <input_port name="max_joint_delta_deg"
+                  type="double">Per-axis limit for target_joint. Leave empty for target_pose</input_port>
+      <input_port name="user"
+                  default="0"
+                  type="int">User frame</input_port>
+      <input_port name="tool"
+                  default="0"
+                  type="int">Tool frame</input_port>
+    </Action>
+    <Action ID="MoveL"
+            editable="true">
+      <input_port name="max_distance_mm"
+                  type="double">Pose displacement limit</input_port>
+      <input_port name="max_rotation_deg"
+                  type="double">Pose rotation limit</input_port>
+      <input_port name="target_pose"
+                  type="std::string">UI Flange Pose copy: x,y,z,rx,ry,rz (mm, deg)</input_port>
+      <input_port name="speed"
+                  default="10"
+                  type="int">Linear speed (1..20 mm/s)</input_port>
+      <input_port name="acceleration"
+                  default="5"
+                  type="int">Linear acceleration (1..100)</input_port>
+      <input_port name="user"
+                  default="0"
+                  type="int">User frame ID (must be 0)</input_port>
+      <input_port name="tool"
+                  default="0"
+                  type="int">Tool frame ID (must be 0)</input_port>
+    </Action>
+    <Action ID="PBVSApproach"
+            editable="true">
+      <input_port name="gap_mm"
+                  default="15"
+                  type="double">Preapproach standoff gap (12..18 mm)</input_port>
+      <input_port name="speed_mm_s"
+                  default="8"
+                  type="double">Approach speed limit (1..8 mm/s)</input_port>
+    </Action>
+    <Action ID="ShallowInsertion"
+            editable="true">
+      <input_port name="depth_mm"
+                  default="1.5"
+                  type="double">Shallow PE insertion depth (0.5..1.5 mm)</input_port>
+      <input_port name="speed_mm_s"
+                  default="2"
+                  type="double">Insertion speed limit (0.25..2 mm/s)</input_port>
+    </Action>
+    <Action ID="StartDpiSession"
+            editable="true"/>
+    <Action ID="WaitSocketStationary"
+            editable="true"/>
+    <Action ID="WaitSocketVisible"
+            editable="true">
+      <input_port name="duration_s"
+                  default="5"
+                  type="double">Post-arrival timeout (s)</input_port>
+    </Action>
+  </TreeNodesModel>
+
 </root>

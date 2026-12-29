@@ -8,31 +8,48 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from action_msgs.msg import GoalStatus, GoalStatusArray
 from std_msgs.msg import String
-from anyplug_interfaces.srv import GetPose, MovL, ServoP, Stop
+from anyplug_interfaces.srv import GetPose, MovJ, MovL, ServoP, Stop
 
 from .control_laws import pose_difference, pose_from_vector
 
 FEED_TOPIC = "/dobot_bringup_ros2/msg/FeedInfo"
 GET_POSE_SERVICE = "/dobot_bringup_ros2/srv/GetPose"
+MOVE_J_SERVICE = "/dobot_bringup_ros2/srv/MovJ"
 MOVE_L_SERVICE = "/dobot_bringup_ros2/srv/MovL"
 SERVO_P_SERVICE = "/dobot_bringup_ros2/srv/ServoP"
 STOP_SERVICE = "/dobot_bringup_ros2/srv/Stop"
 CONFLICT_TOPICS = ("/anyplug/waypoint_task/_action/status",)
 
 
-def parse_move_request(req) -> tuple[np.ndarray, int, int, int, int]:
-    pose_vec = np.asarray(req.target_pose, dtype=float)
-    if pose_vec.shape != (6,) or not np.isfinite(pose_vec).all():
-        raise ValueError("MoveL requires six finite target_pose values")
-    user, tool = int(req.user), int(req.tool)
-    if user != 0 or tool != 0:
-        raise ValueError("MoveL requires User 0 / Tool 0")
-    speed, accel = int(req.speed), int(req.acceleration)
-    if not 1 <= speed <= 20:
-        raise ValueError("MoveL speed must be 1..20 mm/s")
-    if not 1 <= accel <= 100:
-        raise ValueError("MoveL acceleration must be 1..100")
-    return pose_from_vector(pose_vec), speed, accel, user, tool
+def parse_move_request(req):
+    target = np.asarray(req.target, dtype=float)
+    if req.motion not in ("move_l", "move_j_pose", "move_j_joint"):
+        raise ValueError("Invalid start motion")
+    if target.shape != (6,) or not np.isfinite(target).all():
+        raise ValueError("Expected six finite start coordinates")
+    if req.user != 0 or req.tool != 0:
+        raise ValueError("Start move requires User 0 / Tool 0")
+    if not 1 <= req.speed <= 20 or not 1 <= req.acceleration <= 100:
+        raise ValueError("Start speed must be 1..20 and acceleration 1..100")
+    bounds = (req.max_distance_mm, req.max_rotation_deg, req.max_joint_delta_deg)
+    if not np.isfinite(bounds).all():
+        raise ValueError("Non-finite start limits")
+    if req.motion == "move_j_joint":
+        if req.max_joint_delta_deg <= 0 or req.max_distance_mm or req.max_rotation_deg:
+            raise ValueError("Joint target requires a positive per-axis range only")
+        return target.copy()
+    if req.max_distance_mm <= 0 or not 0 < req.max_rotation_deg <= 180 or req.max_joint_delta_deg:
+        raise ValueError("Pose target requires positive distance and rotation limits only")
+    return pose_from_vector(target)
+
+
+def build_movj_request(req):
+    # MovJ v and a are percentages. Never reuse the MovL linear speed parameter.
+    return MovJ.Request(
+        mode=req.motion == "move_j_joint",
+        **dict(zip("abcdef", map(float, req.target))),
+        param_value=["user=0", "tool=0", f"v={req.speed}", f"a={req.acceleration}", "cp=0"],
+    )
 
 
 def build_movl_request(target: np.ndarray, speed: int, acceleration: int, user: int = 0, tool: int = 0):
@@ -126,6 +143,8 @@ class DobotAdapter:
         self.ever_commanded = False
         self.conflicting = False
 
+        self.joints_deg = None
+        self.movj_client = node.create_client(MovJ, MOVE_J_SERVICE)
         self.movl_client = node.create_client(MovL, MOVE_L_SERVICE)
         self.servop_client = node.create_client(ServoP, SERVO_P_SERVICE)
         self.stop_client = node.create_client(Stop, STOP_SERVICE)
@@ -150,6 +169,10 @@ class DobotAdapter:
                 return
             pose = pose_from_vector(vec)
             stamp = self.now_s()
+            self.joints_deg = None
+            joints = np.asarray(data.get("q_actual", []), dtype=float)
+            if joints.shape == (6,) and np.isfinite(joints).all():
+                self.joints_deg = joints
             self.buffer.push(stamp, pose, mode)
             if "user_coordinate" in data and "tool_coordinate" in data:
                 if int(data["user_coordinate"]) == 0 and int(data["tool_coordinate"]) == 0:
@@ -193,6 +216,7 @@ class DobotAdapter:
         self.servo_future = self.servop_client.call_async(build_servop_request(target))
 
     def stop(self):
+        self.stop_future = None
         if self.stop_client.service_is_ready():
             self.stop_future = self.stop_client.call_async(Stop.Request())
 
@@ -205,31 +229,44 @@ class DobotAdapter:
 
 
 class StartPoseMove:
-    """Nonblocking one-shot MovL to the XML-configured start pose."""
+    """Single dispatch with measured pose or direct joint completion feedback."""
 
     def __init__(self, adapter: DobotAdapter):
         self.adapter = adapter
         self.moving = False
         self.target = np.eye(4, dtype=float)
-        self.speed = 10
-        self.acceleration = 5
-        self.user = 0
-        self.tool = 0
-        self.started = 0.0
-        self.sent: float | None = None
-        self.stable: float | None = None
-        self.arrived: float | None = None
-        self.source = np.eye(4, dtype=float)
-        self.frame_source = ""
-        self.future = None
 
     def reset(self, now: float, request):
-        self.target, self.speed, self.acceleration, self.user, self.tool = parse_move_request(request)
+        self.request = request
+        self.target = parse_move_request(request)
+        self.joint = request.motion == "move_j_joint"
+        self.linear = request.motion == "move_l"
         self.started = float(now)
-        self.sent = self.stable = self.arrived = None
+        self.sent = self.stable = None
         self.moving = False
         self.future = None
         self.adapter.stop_future = None
+
+    def joint_error(self):
+        measured = self.adapter.joints_deg
+        if measured is None or measured.shape != (6,) or not np.isfinite(measured).all():
+            raise ValueError("Missing or invalid q_actual (degrees)")
+        return float(np.max(np.abs(self.target - measured)))
+
+    def reached(self, actual):
+        return self.joint_error() <= 0.2 if self.joint else at_pose(self.target, actual)
+
+    def check_range(self, actual):
+        r = self.request
+        if self.joint:
+            delta = self.joint_error()
+            if delta > r.max_joint_delta_deg:
+                raise ValueError(f"Start joint change {delta:.2f} exceeds {r.max_joint_delta_deg:g} deg")
+        else:
+            dist, angle = pose_difference(self.target, actual)
+            if dist * 1000 > r.max_distance_mm or np.rad2deg(angle) > r.max_rotation_deg:
+                raise ValueError(f"Start displacement {dist*1000:.1f} mm / {np.rad2deg(angle):.1f} deg "
+                                 f"exceeds {r.max_distance_mm:g} mm / {r.max_rotation_deg:g} deg")
 
     def _idle(self, mode: int) -> bool:
         now = self.adapter.now_s()
@@ -242,7 +279,7 @@ class StartPoseMove:
                 return False
         return self.adapter.frame_source in ("feed_ids", "get_pose_verified")
 
-    def tick(self, now: float, has_fresh_target: bool) -> str:
+    def tick(self, now: float) -> str:
         actual, mode = self.adapter.latest_arm()
         if self.adapter.conflicting:
             raise ValueError("Conflicting arm task active")
@@ -251,58 +288,43 @@ class StartPoseMove:
         if not self.adapter.stop_client.service_is_ready():
             raise ValueError("Stop service unavailable")
 
-        if self.arrived is not None:
-            if not at_pose(self.target, actual) or mode != 5:
-                raise ValueError("Arm left start pose")
-            if now - self.arrived > 5.0:
-                raise ValueError("At start pose, no stable target observation")
-            if has_fresh_target and self._idle(mode):
-                return "start_ready"
-            return "waiting_for_fresh_socket"
-
         if self.sent is None:
+            client = self.adapter.movl_client if self.linear else self.adapter.movj_client
             if now - self.started > 3.0:
-                raise ValueError("Waiting for verified idle feedback / MovL service")
-            if not self._idle(mode) or not self.adapter.movl_client.service_is_ready():
+                raise ValueError("Waiting for verified idle feedback / start motion service")
+            if not self._idle(mode) or not client.service_is_ready():
                 return "checking_start_pose"
-            dist, angle = pose_difference(self.target, actual)
-            if dist > 0.25 or angle > np.deg2rad(30.0):
-                raise ValueError("S1 start outside local move limit (250 mm / 30 deg)")
+            self.check_range(actual)
             self.sent = now
-            self.source = actual.copy()
             self.frame_source = self.adapter.frame_source
-            if not at_pose(self.target, actual):
-                req = build_movl_request(self.target, self.speed, self.acceleration, self.user, self.tool)
+            if not self.reached(actual):
+                r = self.request
+                command = (build_movl_request(self.target, r.speed, r.acceleration, r.user, r.tool)
+                           if self.linear else build_movj_request(r))
                 self.moving = self.adapter.ever_commanded = True
-                self.future = self.adapter.movl_client.call_async(req)
+                self.future = client.call_async(command)
                 return "moving_to_start"
 
         if now - self.sent > 60.0:
-            raise ValueError("Start pose MovL timed out")
+            raise ValueError("Start move timed out")
         if self.adapter.frame_source != self.frame_source:
-            raise ValueError("Tool feedback source changed during MovL")
+            raise ValueError("Tool feedback source changed during start move")
         if self.future is not None:
             if not self.future.done():
                 if now - self.sent > 1.0:
-                    raise ValueError("MovL acknowledgement timeout")
-                return "waiting_for_movl"
+                    raise ValueError("Start move acknowledgement timeout")
+                return "waiting_for_start_ack"
             resp = self.future.result()
             if resp.res != 0:
-                raise ValueError(f"MovL rejected: {resp.res}")
+                raise ValueError(f"{self.request.motion} rejected: {resp.res}")
             self.future = None
 
-        delta = self.target[:3, 3] - self.source[:3, 3]
-        offset = actual[:3, 3] - self.source[:3, 3]
-        along = float(np.clip(np.dot(offset, delta) / max(float(np.dot(delta, delta)), 1e-12), 0.0, 1.0))
-        if float(np.linalg.norm(offset - along * delta)) > 0.005:
-            raise ValueError("Flange left the straight path during MovL")
-
-        if not at_pose(self.target, actual) or not self._idle(mode):
+        if not self.reached(actual) or not self._idle(mode):
             self.stable = None
             return "moving_to_start"
         if self.stable is None:
             self.stable = now
         if now - self.stable >= 0.30:
             self.moving = self.adapter.ever_commanded = False
-            self.arrived = now
+            return "start_ready"
         return "settling_at_start"

@@ -97,6 +97,7 @@ class ManagerNode(Node):
         self.control_worker = Runtime()
         self.tool_control_worker = Runtime()
         self.graph_due = 0.
+        self.manager_conflict = False
         self.status = self.create_publisher(String, STATUS, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_service(ManageDevice, SERVICE, self.manage)
         self.create_subscription(GoalStatusArray, TASK, self.task_feedback,
@@ -180,6 +181,12 @@ class ManagerNode(Node):
     def queue_pulsa_disable(self, kind, role="arm_main", allowed=True, disconnected=False):
         if self.pulsa_disable_pending:
             raise ValueError("Pulsa7 disable is already in progress")
+        # Never disable an external robot, even when it publishes idle feedback.
+        arm = self.supervisor.runtimes["arm_main"]
+        if arm.process is None or arm.process.poll() is not None or arm.state == "Stopping":
+            if kind == "shutdown":
+                return None
+            raise ValueError("No running arm driver owned by this manager")
         if kind != "shutdown" and not disconnected and not allowed:
             raise ValueError("Stop blocked: confirm task idle and fresh stationary device feedback")
         if not self.pulsa_should_disable("shutdown" if kind == "shutdown" else
@@ -295,7 +302,24 @@ class ManagerNode(Node):
                 qos = QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability)
                 self.sources[role] = (topic, self.create_subscription(cls, topic, frame, qos))
 
+    def check_conflict(self):
+        conflict = self.count_publishers(STATUS) > 1
+        if conflict != self.manager_conflict:
+            self.manager_conflict = conflict
+            if conflict:
+                self.get_logger().error("Device Manager conflict: lifecycle commands and autostart blocked")
+                self.autostart_at = None
+                for state in self.supervisor.runtimes.values():
+                    if state.next_action == "restart":
+                        state.next_action, state.next_profile = "stopped", None
+                    if state.state == "Restarting":
+                        state.state, state.detail = "Stopped", "Restart canceled due to manager conflict"
+            else:
+                self.get_logger().info("Device Manager conflict cleared")
+        return conflict
+
     def poll(self):
+        self.check_conflict()
         self.finish_pulsa_disable()
         if monotonic() >= self.graph_due:
             self.inspect_graph()
@@ -320,6 +344,7 @@ class ManagerNode(Node):
             self.tool_control_worker.process = None
             self.tool_control_worker.detail = f"End Effector control services exited with code {code}"
         payload = self.supervisor.snapshot()
+        payload["manager_conflict"] = self.manager_conflict
         for device in payload["devices"]:
             role = device["id"]
             device["stop_requires_confirmation"] = self.supervisor.disconnected_arm(role, self.feedback.get(role))
@@ -410,6 +435,8 @@ class ManagerNode(Node):
     def manage(self, request, response):
         role, operation = request.device_id, request.operation
         try:
+            if operation not in ("session_status", "log") and self.check_conflict():
+                raise ValueError("Device Manager conflict: multiple status publishers in this ROS domain")
             if operation in ("session_status", "shutdown"):
                 if not self.session_token or request.model != self.session_token:
                     raise ValueError("The Device Manager belongs to a different startup session")

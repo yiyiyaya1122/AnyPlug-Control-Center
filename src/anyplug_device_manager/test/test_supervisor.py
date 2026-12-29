@@ -112,7 +112,7 @@ def test_disconnected_arm_can_stop_after_confirmation_and_start_the_saved_model(
     state = manager.runtimes[arm]
     last_sample = (clock[0], True, "Joint feedback")
     manager.monitor(arm, True, last_sample)
-    node = SimpleNamespace(supervisor=manager, feedback={arm: last_sample},
+    node = SimpleNamespace(supervisor=manager, check_conflict=lambda: False, feedback={arm: last_sample},
                            tasks_idle=lambda: False, may_stop=lambda role: False,
                            queue_pulsa_disable=lambda *args, **kwargs: None)
 
@@ -352,6 +352,8 @@ def test_pulsa_stop_disables_before_the_driver_exits(monkeypatch, tmp_path):
         return response
 
     helper.create_service(srv.DisableRobot, DOBOT_DISABLE, disable)
+    # Exercise process ownership without launching a vendor driver against a real IP.
+    manager.supervisor.launcher = lambda *_: (sys.executable, "-c", "import time; time.sleep(60)")
     manager.supervisor.save("arm_main", "dobot_pulsa7", {})
     manager.supervisor.start("arm_main", False)
     state = manager.supervisor.runtimes["arm_main"]

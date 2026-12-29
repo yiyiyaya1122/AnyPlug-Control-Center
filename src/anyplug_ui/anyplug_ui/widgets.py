@@ -34,7 +34,7 @@ def set_chip(widget, text, tone=""):
 
 def status_tone(status):
     return {"Online": "good", "Ready": "good", "Running": "good", "Receiving": "good",
-            "Fault": "bad", "Paused": "warn", "Stale": "warn", "External": "warn"}.get(status, "")
+            "Device Manager Conflict": "bad", "Fault": "bad", "Paused": "warn", "Stale": "warn", "External": "warn"}.get(status, "")
 
 
 def row(*items, spacing=8):
