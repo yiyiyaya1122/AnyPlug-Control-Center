@@ -1,0 +1,9 @@
+# Used by the separate power_on and enable endpoints. Both require fresh references.
+string address
+builtin_interfaces/Time issued_at
+float64[6] joint_reference
+float64[6] tcp_reference
+---
+bool success
+bool dispatched
+string message

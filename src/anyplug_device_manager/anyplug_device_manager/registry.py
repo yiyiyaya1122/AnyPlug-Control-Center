@@ -1,4 +1,5 @@
 """Approved driver packages and their launch arguments."""
+import os
 import re
 from math import isfinite
 from pathlib import Path
@@ -22,6 +23,11 @@ def slot(role):
 
 
 MODELS = {
+    "aubo_is7": {
+        "kind": "arm", "label": "AUBO-iS7 (ROS2)", "fields": {
+            "address": {"label": "Controller IP", "type": "string", "required": True, "default": "192.168.10.101"},
+        },
+    },
     "flexiv_rizon4": {
         "kind": "arm", "label": "Flexiv Rizon 4", "fields": {
             "serial": {"label": "Robot serial", "type": "string", "required": True, "default": ""},
@@ -119,7 +125,7 @@ def identity(profile):
     model, config = profile["model"], profile["configuration"]
     if model == "dahuan_rgi":
         return "serial-port", str(Path(config["port"]).resolve())
-    if model == "dobot_pulsa7":
+    if model in ("aubo_is7", "dobot_pulsa7"):
         return "controller-ip", config["address"]
     return model, config["serial"].casefold()
 
@@ -140,6 +146,10 @@ def joint_hold(position, velocity, count, previous):
 
 def command(role, profile):
     model, config = profile["model"], profile["configuration"]
+    if model == "aubo_is7":
+        return ("ros2", "launch", "aubo_driver", "aubo.launch.py",
+                f"address:={config['address']}",
+                f"controls:={str(os.environ.get('ANYPLUG_AUBO_MANUAL') == 'true').lower()}")
     if model == "dobot_pulsa7":
         return ("env", f"IP_address={config['address']}", f"DOBOT_TYPE={config.get('robot_type', 'cr5')}",
                 "ros2", "launch", "dobot_bringup", "dobot_bringup_ros2.launch.py",
@@ -155,7 +165,8 @@ def command(role, profile):
         options = {"initial_reset": "false", "depth_module.depth_profile": "640x480x15",
                    "depth_module.color_profile": "640x480x15", "rgb_camera.color_profile": "640x480x15",
                    "wait_for_device_timeout": "10.", **config.get("driver_options", {})}
-        return ("ros2", "launch", "realsense2_camera", "rs_launch.py", f"camera_name:={role}",
+        return ("ros2", "launch", "realsense2_camera", "rs_launch.py",
+                "camera_namespace:=/", f"camera_name:={role}",
                 f"serial_no:=_{config['serial']}", "enable_color:=true",
                 f"enable_depth:={str(config['depth']).lower()}",
                 *(f"{key}:={value}" for key, value in options.items()))

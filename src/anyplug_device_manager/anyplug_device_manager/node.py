@@ -20,8 +20,10 @@ from anyplug_interfaces.msg import TaskStatus
 from anyplug_interfaces.srv import ManageDevice
 
 from .machine_profile import load_machine_profile, parse_machine_profile
+from . import aubo_readonly as aubo
 from .registry import joint_hold, slot
 from .supervisor import Runtime, Supervisor
+from .gnome_runner import GnomeTerminalProcess, GnomeTerminalRunner
 from .tmux_runner import TmuxProcess, TmuxRunner
 
 STATUS = "/anyplug/device_manager/status"
@@ -72,8 +74,16 @@ class ManagerNode(Node):
             self.lock.close()
             raise ValueError(f"A manager already owns {root}") from error
         self.session_token = os.environ.get("ANYPLUG_TMUX_TOKEN", "")
-        runner = (TmuxRunner(os.environ["ANYPLUG_TMUX_SESSION"], os.environ.get("ANYPLUG_TMUX_ENV"))
-                  if self.session_token and os.environ.get("TMUX") else None)
+        if self.session_token and os.environ.get("TMUX"):
+            runner = TmuxRunner(os.environ["ANYPLUG_TMUX_SESSION"], os.environ.get("ANYPLUG_TMUX_ENV"))
+        elif self.session_token and os.environ.get("ANYPLUG_GNOME_RUN_DIR"):
+            runner = GnomeTerminalRunner(
+                os.environ["ANYPLUG_GNOME_RUN_DIR"],
+                os.environ.get("ANYPLUG_GNOME_ENV"),
+                os.environ.get("ANYPLUG_GNOME_WORKSPACE"),
+            )
+        else:
+            runner = None
         self.supervisor = Supervisor(root / "devices.json", root / "logs", process_runner=runner)
         self.shutting_down = False
         self.autostart_at = None
@@ -83,6 +93,8 @@ class ManagerNode(Node):
         if machine_yaml:
             self.apply_machine_yaml(machine_yaml, auto_start)
         self.feedback = {}
+        self.aubo_sample = None
+        self.create_subscription(String, aubo.TOPIC, self.aubo_state, 1)
         self.stationary = {}
         self.arm_previous = None
         self.dobot_status_at = None
@@ -146,8 +158,23 @@ class ManagerNode(Node):
         self.feedback["arm_main"] = (now, valid, f"Received {count} {label} joint positions" if valid else "Invalid joint feedback")
         self.stationary["arm_main"] = (now, still)
 
+    def aubo_state(self, message):
+        active = self.supervisor.runtimes["arm_main"].active
+        if not active or active["model"] != aubo.MODEL:
+            return
+        try:
+            data = aubo.validate_sample(json.loads(message.data), active["configuration"]["address"])
+        except (ValueError, TypeError, OverflowError):
+            return
+        now = monotonic()
+        valid, still, self.arm_previous = joint_hold(data["position"], data["velocity"], 6, self.arm_previous)
+        self.stationary["arm_main"] = (now, still)
+        self.aubo_sample = data
+        detail = f"ROS2 · {data['address']} · {data['mode']} · {data['safety']}"
+        self.feedback["arm_main"] = (now, valid, detail)
+
     def flexiv_joints(self, message):
-        if self.arm_model() != "dobot_pulsa7":
+        if self.arm_model() not in ("dobot_pulsa7", aubo.MODEL):
             self.note_arm(message, 7, "Flexiv")
 
     def dobot_status(self, _message):
@@ -254,7 +281,7 @@ class ManagerNode(Node):
     @staticmethod
     def stop_signal(state):
         process = getattr(state, "process", state)
-        return signal.SIGTERM if isinstance(process, TmuxProcess) else signal.SIGINT
+        return signal.SIGTERM if isinstance(process, (TmuxProcess, GnomeTerminalProcess)) else signal.SIGINT
 
     def may_stop(self, role):
         if slot(role)[0] == "camera":
@@ -272,7 +299,7 @@ class ManagerNode(Node):
         for role in self.supervisor.runtimes:
             kind, _ = slot(role)
             if kind == "arm":
-                topic = DOBOT_JOINT if self.arm_model() == "dobot_pulsa7" else ARM_JOINT
+                topic = {PULSA: DOBOT_JOINT, aubo.MODEL: aubo.TOPIC}.get(self.arm_model(), ARM_JOINT)
                 self.external[role] = bool(self.count_publishers(topic))
                 continue
             if kind == "tool":
@@ -320,6 +347,9 @@ class ManagerNode(Node):
             self.tool_control_worker.process = None
             self.tool_control_worker.detail = f"End Effector control services exited with code {code}"
         payload = self.supervisor.snapshot()
+        arm = self.supervisor.runtimes["arm_main"]
+        if arm.state == "Ready" and self.arm_model() == aubo.MODEL and self.aubo_sample:
+            payload["aubo"] = self.aubo_sample
         for device in payload["devices"]:
             role = device["id"]
             device["stop_requires_confirmation"] = self.supervisor.disconnected_arm(role, self.feedback.get(role))
@@ -346,6 +376,10 @@ class ManagerNode(Node):
         return self.start_arm_control(existing)
 
     def start_arm_control(self, existing):
+        if self.arm_model() == aubo.MODEL:
+            if self.supervisor.runtimes["arm_main"].state != "Ready":
+                raise ValueError("Start the AUBO driver and wait for feedback")
+            return "AUBO ROS2 command services and motion Action are provided by aubo_driver"
         if any(name.endswith("/arm_to_joint") for name in existing):
             return "Existing legacy control services detected"
         if self.control_worker.process:

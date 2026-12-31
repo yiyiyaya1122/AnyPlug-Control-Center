@@ -1,0 +1,10 @@
+# Global speed and acceleration multiplier, fraction in [0.01, 1.0].
+string address
+builtin_interfaces/Time issued_at
+float64[6] joint_reference
+float64[6] tcp_reference
+float64 fraction
+---
+bool success
+bool dispatched
+string message

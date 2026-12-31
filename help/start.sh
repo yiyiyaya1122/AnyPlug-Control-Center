@@ -5,7 +5,8 @@ usage() {
     cat <<'EOF'
 Usage: ./help/start.sh [start|status|stop|attach|ui-only] [arguments...]
 
-  start    Start the Device Manager, Control Center, task server and enabled hardware in one
+  start    Without a site file, open an empty local station (no hardware or tasks).
+           Otherwise start the Device Manager, Control Center, task server and enabled hardware in one
            detached tmux session, then return (default). Ctrl-C or Ctrl-\ in a tmux
            window restarts that program. Kill the window to close it.
   status   Show the tmux windows and their process status.
@@ -68,7 +69,7 @@ load_workspace() {
 session_variable() {
     case "$1" in
         ANYPLUG_TMUX_SESSION|ANYPLUG_TMUX_TOKEN|ANYPLUG_TMUX_ENV|ANYPLUG_ROS_SETUP|\
-        ANYPLUG_ROS_DOMAIN_ID|ANYPLUG_LEGACY_SETUP|ANYPLUG_DDS_ENV|ANYPLUG_CONTROLS|ANYPLUG_MACHINE_YAML|\
+        ANYPLUG_ROS_DOMAIN_ID|ANYPLUG_LEGACY_SETUP|ANYPLUG_DDS_ENV|ANYPLUG_AUBO_MANUAL|ANYPLUG_CONTROLS|ANYPLUG_MACHINE_YAML|\
         ROS_*|RMW_*|FASTDDS_*|FASTRTPS_*|CYCLONEDDS_*|RCUTILS_*|\
         DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|QT_*) return 0 ;;
         *) return 1 ;;
@@ -136,8 +137,19 @@ start_all() {
     [[ "$tasks" == auto || "$tasks" == true || "$tasks" == false ]] ||
         fail "tasks must be auto, true or false"
     session_exists && fail "Session $session already exists. Use status or attach."
-    machine_yaml="$(machine_file "$machine_yaml")"
-    export ANYPLUG_MACHINE_YAML="$machine_yaml"
+    local machine_args=()
+    if [[ -z "$machine_yaml" && ! -e "$HOME/.ros/plugconfig/anyplug.machine.yaml" ]]; then
+        printf 'No site YAML. Opening an empty local station without drivers or tasks.\n'
+        auto_start=false
+        controls=false
+        tasks=false
+        state_dir="$HOME/.config/anyplug-control/empty-station"
+        export ROS_LOCALHOST_ONLY=1
+    else
+        machine_yaml="$(machine_file "$machine_yaml")"
+        export ANYPLUG_MACHINE_YAML="$machine_yaml"
+        machine_args=(-p "machine_yaml:=$machine_yaml")
+    fi
 
     local override_domain="${ROS_DOMAIN_ID:-}" domain variable
     for variable in ANYPLUG_ROS_SETUP ANYPLUG_LEGACY_SETUP ANYPLUG_DDS_ENV; do
@@ -146,20 +158,32 @@ start_all() {
         fi
     done
     load_workspace
-    domain="$(python3 - "$machine_yaml" <<'PY'
+    domain=""
+    if [[ -n "$machine_yaml" ]]; then
+        domain="$(python3 - "$machine_yaml" <<'PY'
 import sys
 from anyplug_device_manager.machine_profile import load_machine_profile
 
 try:
-    _, domain, _ = load_machine_profile(sys.argv[1])
+    profiles, domain, _ = load_machine_profile(sys.argv[1])
     if domain is not None and (isinstance(domain, bool) or not str(domain).isdecimal()
                                or not 0 <= int(domain) <= 232):
         raise ValueError(f"Invalid ROS domain: {domain}")
 except (OSError, ValueError) as error:
     sys.exit(str(error))
-print("" if domain is None else int(domain))
+print(("aubo/" if profiles.get("arm_main", {}).get("model") == "aubo_is7" else "")
+      + ("" if domain is None else str(int(domain))))
 PY
 )"
+    fi
+    export ANYPLUG_AUBO_MANUAL=false
+    if [[ "$domain" == aubo/* ]]; then
+        export ANYPLUG_AUBO_MANUAL="$controls"
+        domain="${domain#aubo/}"
+        controls=false
+        tasks=false
+        export ROS_LOCALHOST_ONLY=1
+    fi
     export ROS_DOMAIN_ID="${override_domain:-${domain:-${ROS_DOMAIN_ID:-0}}}"
     [[ "$ROS_DOMAIN_ID" =~ ^[0-9]{1,3}$ && 10#$ROS_DOMAIN_ID -le 232 ]] || fail "Invalid ROS_DOMAIN_ID: $ROS_DOMAIN_ID"
     export ANYPLUG_ROS_DOMAIN_ID="$ROS_DOMAIN_ID" ANYPLUG_TMUX_SESSION="$session" ANYPLUG_CONTROLS="$controls"
@@ -196,7 +220,7 @@ PY
     done < <(tmux show-environment -g)
     tmux set-option -t "$(tmux display-message -p -t "$pane" '#{session_id}')" update-environment ''
     initialize_pane "$pane" ros2 run anyplug_device_manager device_manager --ros-args \
-        -p "state_dir:=$state_dir" -p "machine_yaml:=$machine_yaml" -p "auto_start:=$auto_start"
+        -p "state_dir:=$state_dir" "${machine_args[@]}" -p "auto_start:=$auto_start"
     python3 "$script_dir/session_control.py" ready "$ANYPLUG_TMUX_TOKEN" 12 >/dev/null ||
         fail "Check the device_manager window with help/start.sh attach."
     open_ui
@@ -206,7 +230,7 @@ PY
     fi
     printf 'tmux session %s started (ROS_DOMAIN_ID=%s). Device readiness is shown in Control Center.\n' \
         "$session" "$ROS_DOMAIN_ID"
-    printf 'Machine YAML: %s\n' "$machine_yaml"
+    printf 'Machine YAML: %s\n' "${machine_yaml:-none}"
     printf 'Attach: %s attach\n' "$script_dir/start.sh"
 }
 

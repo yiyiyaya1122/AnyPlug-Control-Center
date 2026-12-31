@@ -9,5 +9,8 @@ setup(
         ("share/anyplug_device_manager", ["package.xml"]),
     ],
     install_requires=["setuptools"],
-    entry_points={"console_scripts": ["device_manager = anyplug_device_manager.node:main"]},
+    entry_points={"console_scripts": [
+        "device_manager = anyplug_device_manager.node:main",
+        "aubo_readonly = anyplug_device_manager.aubo_readonly:main",
+    ]},
 )

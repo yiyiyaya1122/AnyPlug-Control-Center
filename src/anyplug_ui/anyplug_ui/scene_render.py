@@ -130,34 +130,31 @@ def load_visuals(root, model):
                     42 if cover else 22,
                 ))
         return visuals
-    if model == "dobot_pulsa7":
-        path = root / model / "pulsa7.urdf"
+    if model in ("dobot_pulsa7", "aubo_is7"):
+        aubo = model == "aubo_is7"
+        path = root / "aubo_is7_p0/urdf/aubo_iS7_P0.urdf" if aubo else root / model / "pulsa7.urdf"
+        meshes = root / "aubo_is7_p0/meshes" if aubo else path.parent / "meshes"
         doc = ET.parse(path).getroot()
         for link in doc.findall("link"):
-            visual = link.find("visual")
-            mesh = visual.find("geometry/mesh") if visual is not None else None
-            if mesh is None:
-                continue
-            color = (0.82, 0.84, 0.87)
-            material = visual.find("material/color")
-            if material is not None:
-                rgba = [float(value) for value in material.attrib["rgba"].split()]
-                color = tuple(rgba[:3])
-            origin = visual.find("origin")
-            local = np.eye(4)
-            if origin is not None:
-                xyz = tuple(map(float, origin.get("xyz", "0 0 0").split()))
-                rpy = tuple(map(float, origin.get("rpy", "0 0 0").split()))
-                local[:3, :3] = Rotation.from_euler("xyz", rpy).as_matrix()
-                local[:3, 3] = xyz
-            visuals.append((
-                link.attrib["name"],
-                load_polydata(path.parent / "meshes" / Path(mesh.attrib["filename"]).name, PULSA_FACE_BUDGET),
-                local,
-                color,
-                0.42,
-                30,
-            ))
+            for visual in link.findall("visual"):
+                mesh = visual.find("geometry/mesh")
+                if mesh is None:
+                    continue
+                mesh_file = Path(mesh.attrib["filename"])
+                mesh_path = meshes / (Path(*mesh_file.parts[-2:]) if aubo else mesh_file.name)
+                material = visual.find("material/color")
+                color = (0.82, 0.84, 0.87)
+                if material is not None:
+                    color = tuple(float(value) for value in material.attrib["rgba"].split()[:3])
+                origin = visual.find("origin")
+                local = np.eye(4)
+                if origin is not None:
+                    xyz = tuple(map(float, origin.get("xyz", "0 0 0").split()))
+                    rpy = tuple(map(float, origin.get("rpy", "0 0 0").split()))
+                    local[:3, :3] = Rotation.from_euler("xyz", rpy).as_matrix()
+                    local[:3, 3] = xyz
+                visuals.append((link.attrib["name"], load_polydata(mesh_path, PULSA_FACE_BUDGET),
+                                local, color, 0.25 if aubo else 0.42, 22 if aubo else 30))
         return visuals
     return visuals
 
@@ -259,6 +256,14 @@ class VtkScene:
     def set_robot(self, model, visuals):
         self._clear(self.robot_actors)
         self.model = model
+        if model == "aubo_is7":
+            self.renderer.SetBackground(0.055, 0.075, 0.105)
+            self.renderer.SetBackground2(0.16, 0.22, 0.29)
+            self.floor.GetProperty().SetColor(0.15, 0.20, 0.25)
+        else:
+            self.renderer.SetBackground(0.09, 0.11, 0.14)
+            self.renderer.SetBackground2(0.20, 0.23, 0.27)
+            self.floor.GetProperty().SetColor(0.20, 0.22, 0.24)
         for _link, poly, _local, color, specular, power in visuals:
             actor = _actor(poly, color, specular, power)
             transform = vtkTransform()
@@ -302,6 +307,8 @@ class VtkScene:
         right = np.array([-sin(azimuth), cos(azimuth), 0.0])
         up = np.cross(forward, right)
         center = np.array([0.58 if station else 0.10, 0.0, 0.52 if station else 0.70])
+        if self.model == "aubo_is7" and not station:
+            center = np.array([0., 0., .48])
         distance = (3.15 if station else 2.85) / max(zoom, 0.2)
         scale = 0.0018 * distance
         center = center - right * pan.x() * scale + up * pan.y() * scale

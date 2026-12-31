@@ -35,7 +35,7 @@ def default_machine_yaml():
     except ImportError:
         configured = os.environ.get("ANYPLUG_MACHINE_YAML", "").strip()
         return configured or str(Path.home() / ".ros/plugconfig/anyplug.machine.yaml")
-MODEL_LABELS = {"flexiv_rizon4": "Rizon 4", "dobot_pulsa7": "PULSA 7", "Estimated TCP wrench": "Estimated wrench"}
+MODEL_LABELS = {"aubo_is7": "AUBO-iS7", "flexiv_rizon4": "Rizon 4", "dobot_pulsa7": "PULSA 7", "Estimated TCP wrench": "Estimated wrench"}
 
 
 def model_label(device):
@@ -145,8 +145,10 @@ class HintLineEdit(QLineEdit):
 
 def scene_tools(scene):
     view = QComboBox()
-    view.addItems(["Perspective", "Top", "Side"])
-    view.currentTextChanged.connect(scene.view)
+    view.setObjectName("translatableChoices")
+    for name in ("Perspective", "Top", "Side"):
+        view.addItem(name, name)
+    view.currentIndexChanged.connect(lambda: scene.view(view.currentData()))
     layers = QToolButton(text="Layers")
     layers.setCursor(Qt.PointingHandCursor)
     menu = QMenu(layers)
@@ -160,7 +162,7 @@ def scene_tools(scene):
         option.toggled.connect(select)
     layers.setMenu(menu)
     layers.setPopupMode(QToolButton.InstantPopup)
-    return row(view, layers, action("Reset", lambda: scene.view(view.currentText())))
+    return row(view, layers, action("Reset", lambda: scene.view(view.currentData())))
 
 
 class Page(QWidget):
@@ -660,10 +662,15 @@ class Robot(DevicePage):
         control = panel("Robot Control", self.legacy_panel or label("Robot Control unavailable", "muted"))
         state_scroll = scroll(state)
         state_scroll.setMinimumWidth(352)
-        control_scroll = scroll(control)
-        control_scroll.setMinimumWidth(292)
+        from .aubo_control import AuboPanel
+        self.aubo_editor = AuboPanel(models, backend, self.scene)
+        self.aubo_panel = panel("Robot Control", self.aubo_editor, self.aubo_editor.mode_select)
+        self.aubo_panel.hide()
+        self.control_panel = control
+        control_scroll = scroll(wrap(column(control, self.aubo_panel)))
+        control_scroll.setMinimumWidth(336)
         self.put(split(Qt.Horizontal, state_scroll, panel("Robot Model", self.scene, scene_tools(self.scene)),
-                       control_scroll, sizes=[360, 500, 318]))
+                       control_scroll, sizes=[360, 480, 368]))
         self.wire()
 
     def showEvent(self, event):
@@ -683,8 +690,19 @@ class Robot(DevicePage):
         b, d = self.backend, self.device()
         positions = b.joints.get(d.role, ()) if d and b.available(d.role) else ()
         valid = d and len(positions) == len(d.joint_names) and bool(positions) and all(map(isfinite, positions))
+        is_aubo = bool(d and d.model == "aubo_is7")
+        self.control_panel.setVisible(not is_aubo)
+        self.aubo_panel.setVisible(is_aubo)
+        self.caption.setText("AUBO-iS7 · Joint and TCP feedback" if is_aubo else "Joint feedback, flange pose and motion control")
+        if is_aubo:
+            self.aubo_editor.update_sample(d, b.manager_snapshot.get("aubo") if valid else None)
         self.state_panel.refresh(d.role if d else None, positions if valid else None)
         self.scene.set_state(d, positions if valid else None, b.mode)
+        if is_aubo:
+            data = b.manager_snapshot.get("aubo") if valid else None
+            self.scene.set_tcp_pose(data["tcp"] if data else None)
+        else:
+            self.scene.set_tcp_pose(None)
         if self.legacy_panel:
             self.legacy_panel.refresh()
 
@@ -959,7 +977,7 @@ class Tool(DevicePage):
         if legacy:
             for button, key in zip(self.maintenance.findChildren(QPushButton), ("tool_init", "tool_clear")):
                 button.setEnabled(b.ready(key))
-        kind = next((name for name in features[:3] if d and b.supports(d.role, name)), "rgi" if dual else "")
+        kind = "rgi" if dual else next((name for name in features[:3] if d and b.supports(d.role, name)), "")
         diagram = (1 - axes[0]/1000.) if axes else value
         rotation = axes[1] if axes and rotary else None
         self.preview.update_tool(kind, diagram if d and b.available(d.role) else None, rotation)

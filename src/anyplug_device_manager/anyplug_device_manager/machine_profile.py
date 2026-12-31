@@ -56,6 +56,13 @@ def parse_machine_profile(text):
 
     flexiv = machine.get("flexiv")
     dobot = machine.get("dobot")
+    aubo = machine.get("aubo")
+    if aubo is not None:
+        if flexiv is not None or dobot is not None:
+            raise ValueError("AUBO cannot share the arm slot with another model")
+        if not isinstance(aubo, dict) or set(aubo) != {"ip"}:
+            raise ValueError("AUBO read-only profile requires only ip")
+        add("arm_main", "aubo_is7", {"address": aubo["ip"]})
     if flexiv is not None and dobot is not None:
         raise ValueError("Configure either flexiv or dobot, not both")
     if flexiv is not None:

@@ -1,0 +1,95 @@
+# ============================================================
+# AuboForceHybrid 遨博导纳力位混合柔顺控制服务
+# 基于 AUBO ARCS ForceControl 导纳模型 (M-D-K) + moveLine 直线轨迹实现，
+# 参考 Flexiv ForceHybrid 接口风格：
+#   - 支持多路点逐段设置各轴目标力/力矩（waypoint_wrenches + target_wrench）
+#   - 支持独立配置 x/y/z/rx/ry/rz 6 轴柔顺等级（stiffness_scale）及阻尼等级（damping_scale）
+#   - 支持显式 M/D/K 导纳参数覆盖、力控坐标系选择、最大接触力保护及超时策略
+# ============================================================
+
+# ----- 必填：最终目标 TCP 位姿（基坐标系，位置 m，姿态四元数 x,y,z,w） -----
+geometry_msgs/Pose target_pose
+
+# ----- 可选：中间路点列表（基坐标系，位置 m，姿态四元数 x,y,z,w） -----
+geometry_msgs/Pose[] waypoints
+
+# ----- 可选：各路点目标力/力矩（按 waypoints 顺序，每组 6 个值：fx,fy,fz,mx,my,mz，单位 N / N·m） -----
+# - 为空：所有路点复用 target_wrench
+# - 长度为 6*len(waypoints)：第 i 段（驶向 waypoints[i]）使用第 i 组，最终段使用 target_wrench
+# - 长度为 6*(len(waypoints)+1)：显式覆盖所有路段（含最终段）
+float64[] waypoint_wrenches
+
+# ----- 可选：直线运动参数（<=0 或空字符串使用默认值） -----
+# TCP 线速度 m/s（默认 0.05）
+float64 linear_vel
+# TCP 线加速度 m/s^2（默认 0.2）
+float64 linear_acc
+# 路点交融半径：支持 Flexiv 风格（如 "Z50"->0.05m、"Z10"->0.01m）或米数值字符串（如 "0.005"）；
+# 空或 "Z0" 表示不交融。仅当相邻路点目标力一致时启用交融，逐段变力时自动逐段切换目标力。
+string zone_radius
+
+# ----- 力控坐标系与 6 轴力/柔顺配置 -----
+# 力控参考坐标系：
+#   "" / "TCP" / "TCP ONLINE" / "0 0 0 0 0 0 TCP ONLINE" -> TOOL_FORCE（feature = 当前 tcp_offset，随 TCP 实时跟随）
+#   "FLANGE" / "TOOL"                                    -> TOOL_FORCE（feature = [0,0,0,0,0,0]）
+#   "BASE" / "WORLD" / "NONE"                            -> NONE（基坐标系）
+#   "FRAME" / "CURRENT_TCP" / "TCP START"                -> FRAME_FORCE（feature = 启动时刻 TCP 位姿）
+#   "MOTION"                                             -> MOTION_FORCE（沿运动方向）
+#   "x y z rx ry rz FRAME|TOOL|TCP"                      -> 自定义特征位姿（m, rad）
+string force_coord
+
+# 6 轴控制模式 [x, y, z, rx, ry, rz]：
+#   0 = 位置/阻抗柔顺轴（stiffness_scale < 1.0 时开启导纳弹性柔顺、目标力=0；== 1.0 时刚性位置跟踪）
+#   1 = 恒力控制轴（开启导纳力控，弹簧刚度 K=0，施加当前路点的目标力/力矩）
+#   2 = 纯浮动柔顺轴（开启导纳，K=0 且目标力=0，仅保留阻尼）
+# 若全为 0 且 waypoint_wrenches/target_wrench 中某轴非 0，则自动按该段非 0 轴开启力控。
+int32[6] force_axis
+
+# 最终段（目标点）的目标力/力矩 [fx, fy, fz, mx, my, mz]（N / N·m）
+float64[6] target_wrench
+
+# 6 轴柔顺/刚度等级 [x, y, z, rx, ry, rz]，范围 [0.0, 1.0]：
+#   值越小越柔顺（软），值越大越刚硬；全 0 时默认 [1, 1, 1, 1, 1, 1]。
+#   - force_axis==0 且 0 <= stiffness_scale < 1.0：开启该轴导纳弹性柔顺（K = stiffness_scale * K_max）
+#   - force_axis==0 且 stiffness_scale >= 1.0：该轴刚性位置控制
+#   - force_axis==1 或 2：弹簧刚度 K 强制为 0
+float64[6] stiffness_scale
+
+# ----- 可选：AUBO 导纳高级调参（全 0 时由 stiffness_scale 自动计算） -----
+# 6 轴阻尼等级 [x, y, z, rx, ry, rz]，范围 [0.0, 1.0]，全 0 时默认 0.5（越大越稳、响应越缓）
+float64[6] damping_scale
+# 显式导纳质量 M / 阻尼 D / 刚度 K 覆盖（若某数组存在 >0 值则直接使用该数组）
+#   M: [kg, kg, kg, kg·m^2, kg·m^2, kg·m^2]
+#   D: [N·s/m, ..., N·m·s/rad, ...]
+#   K: [N/m, ..., N·m/rad, ...]
+float64[6] admittance_m
+float64[6] admittance_d
+float64[6] admittance_k
+
+# ----- 可选：安全保护与速度限制 -----
+# 最大接触力/力矩保护使能 [x, y, z, rx, ry, rz]（非 0 表示启用）
+int32[6] enable_max_wrench
+# 最大允许接触力/力矩阈值 [fx, fy, fz, mx, my, mz]（N / N·m）
+float64[6] max_contact_wrench
+# 力控方向最大线速度限制 [vx, vy, vz]（m/s；全 0 时默认 0.2 m/s；旋转默认 0.5 rad/s）
+float64[3] max_vel_force_dir
+
+# 是否在启动力控前对末端力传感器执行静态偏置清零（默认 false）
+bool zero_force_sensor
+
+# 到位等待总超时时间（ms）：
+#   <= 0：默认 30000 ms，超时停止并按失败返回
+#   >  0：达到时间上限时停止并退出力控，按成功返回（兼容 Flexiv handleForceHybrid 语义）
+int32 timeout_ms
+
+---
+bool success
+string message
+# 终止原因："reached_target" | "timeout_cap" | "timeout" | "max_wrench" | "cancelled" | "error"
+string stop_reason
+# 已完成的路段数（含最终目标段）
+int32 completed_segments
+# 结束时的 TCP 位姿（基坐标系 [x, y, z, rx, ry, rz]，m / rad）
+float64[6] final_tcp_pose
+# 结束时的 TCP 受力（[fx, fy, fz, mx, my, mz]，N / N·m）
+float64[6] final_tcp_force

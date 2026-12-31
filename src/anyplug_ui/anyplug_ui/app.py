@@ -5,12 +5,13 @@ import signal
 import sys
 from time import strftime
 
-from PyQt5.QtCore import QSize, QTimer
+from PyQt5.QtCore import QSize, QSettings, QTimer
 from PyQt5.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QMainWindow, QPushButton, QStackedWidget,
+    QApplication, QButtonGroup, QComboBox, QFrame, QMainWindow, QPushButton, QStackedWidget,
     QToolButton, QWidget,
 )
 
+from .i18n import LanguageController
 from .pages import Calibration, Cameras, Conveyor, Diagnostics, Force, Overview, Robot, Settings, Tasks, Tool
 from .theme import QSS, icon
 from .widgets import column, label, row, set_chip, status_tone
@@ -24,6 +25,11 @@ class MainWindow(QMainWindow):
     def __init__(self, backend, models):
         super().__init__()
         self.backend = backend
+        self.settings = QSettings("AnyPlug", "ControlCenter")
+        self.language = self.settings.value("language", "en")
+        if self.language not in ("en", "zh"):
+            self.language = "en"
+        self.i18n = LanguageController(QApplication.instance(), self.language)
         self.setWindowTitle("AnyPlug Control Center")
         self.setWindowIcon(icon("logo", "#55dcee", 48))
         self.setMinimumSize(1120, 695)
@@ -58,6 +64,16 @@ class MainWindow(QMainWindow):
         self.clock = QTimer(self, interval=1000)
         self.clock.timeout.connect(self.refresh)
         self.clock.start()
+        self.i18n.refresh()
+
+    def set_language(self, language):
+        self.language = language
+        self.settings.setValue("language", language)
+        self.i18n.set_language(language)
+
+    def retranslate(self):
+        if self.language == "zh":
+            self.i18n.refresh()
 
     def build_top(self):
         bar = QFrame(objectName="top")
@@ -68,11 +84,22 @@ class MainWindow(QMainWindow):
         suffix = label("CONTROL CENTER", "caption")
         branding = row(brand, column(title, suffix, spacing=0), spacing=7)
         self.state_chip = label("", "chip")
+        self.language_selector = QComboBox(objectName="languageSelector")
+        self.language_selector.setAccessibleName("Language / 语言")
+        self.language_selector.addItem("English", "en")
+        self.language_selector.addItem("中文", "zh")
+        self.language_selector.setCurrentIndex(1 if self.language == "zh" else 0)
+        self.language_selector.setFixedWidth(94)
+        self.language_selector.currentIndexChanged.connect(
+            lambda: self.set_language(self.language_selector.currentData()))
         self.stop = QPushButton("Stop robot", objectName="stop")
         self.stop.setIcon(icon("stop", "#ffe4e5"))
         if getattr(self.backend, "legacy", False):
-            self.stop.clicked.connect(lambda: self.backend.execute("stop"))
-        layout = row(branding, self.state_chip, None, self.stop)
+            editor = self.pages["Robot"].aubo_editor
+            self.stop.clicked.connect(lambda: editor.request_stop() if editor.moving()
+                                      else self.backend.execute("stop"))
+            editor.busy_changed.connect(self.refresh)
+        layout = row(branding, self.state_chip, None, self.language_selector, self.stop)
         layout.setContentsMargins(15, 5, 12, 6)
         bar.setLayout(layout)
         return bar
@@ -121,6 +148,7 @@ class MainWindow(QMainWindow):
             item.setVisible(not self.collapsed)
         for name, item in self.nav_buttons.items():
             item.setText("" if self.collapsed else "  " + name)
+        self.retranslate()
 
     def toggle_fullscreen(self):
         self.showNormal() if self.isFullScreen() else self.showFullScreen()
@@ -140,26 +168,35 @@ class MainWindow(QMainWindow):
             self.backend.set_control_page(name)
         if name == "Tasks" and hasattr(page, "workflow"):
             page.workflow.refresh()
+        self.retranslate()
 
     def refresh(self):
         b = self.backend
         set_chip(self.state_chip, b.state, status_tone(b.state))
         legacy = getattr(b, "legacy", False)
-        self.stop.setEnabled(legacy and b.ready("stop"))
+        editor = self.pages["Robot"].aubo_editor
+        self.stop.setEnabled(legacy and (editor.moving() or b.ready("stop")))
         self.stop.setToolTip("Request a robot stop" if self.stop.isEnabled() else "Robot stop service unavailable")
         issues = (sum(d["state"] in ("Fault", "Failed") for d in b.manager_snapshot.get("devices", []))
                   if getattr(b, "managed", False)
                   else sum(v in ("Fault", "Offline", "Stale") for v in b.health.values()))
         age = b.age()
         age_text = f"{age*1000:.0f} ms" if age is not None else "N/A"
-        self.foot.setText(f"Receipt age: {age_text}    /    Control loop: N/A    /    Device issues: {issues}    /    Hardware E-stop: N/A")
+        safety = "Hardware E-stop: N/A"
+        if getattr(b, "managed", False) and b.manager_snapshot.get("aubo") and b.available("arm_main"):
+            safety = "Controller safety: " + b.manager_snapshot["aubo"]["safety"]
+        self.foot.setText(f"Receipt age: {age_text}    /    Control loop: N/A    /    Device issues: {issues}    /    {safety}")
         self.time.setText(strftime("%H:%M:%S"))
+        self.retranslate()
 
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, lambda: self.stack.currentWidget().refresh())
 
     def closeEvent(self, event):
+        if self.pages["Robot"].aubo_editor.command is not None:
+            event.ignore()
+            return
         self.backend.close()
         super().closeEvent(event)
 
@@ -195,9 +232,11 @@ def main(argv=None):
     app.setApplicationName("AnyPlug Control Center")
     app.setStyleSheet(QSS)
     from .legacy import LegacyBackend
-    backend = LegacyBackend(True, managed=True)
+    backend = LegacyBackend(os.environ.get("ANYPLUG_CONTROLS", "true") != "false", managed=True)
     window = MainWindow(backend, models_path(args.models))
     window.resize(width, height)
+    if backend.arm_model() == "aubo_is7":
+        window.navigate("Robot")
     window.show()
 
     def quit_app(*_):

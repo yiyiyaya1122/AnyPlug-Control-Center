@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 import numpy as np
 from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.transform import Rotation
-from PyQt5.QtCore import QLineF, QPointF, Qt, QTimer
+from PyQt5.QtCore import pyqtSignal, QLineF, QPointF, Qt, QTimer
 from PyQt5.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
 from PyQt5.QtWidgets import QWidget
 
@@ -163,8 +163,11 @@ def load_model(root, model):
         for body in doc.findall("worldbody/body"):
             read_body(body, "")
         return parts
-    if model == "dobot_pulsa7":
-        path = root / model / "pulsa7.urdf"
+    if model in ("dobot_pulsa7", "aubo_is7"):
+        # The iS7 URDF provides metre-scale STL geometry in its collision elements.
+        aubo = model == "aubo_is7"
+        path = root / "aubo_is7_p0/urdf/aubo_iS7_P0.urdf" if aubo else root / model / "pulsa7.urdf"
+        meshes = root / "aubo_is7_p0/meshes" if aubo else path.parent / "meshes"
         doc = ET.parse(path).getroot()
         joints = {joint.find("child").attrib["link"]: joint for joint in doc.findall("joint")}
         parts = {}
@@ -175,8 +178,12 @@ def load_model(root, model):
                 mesh = visual.find("geometry/mesh")
                 if mesh is None:
                     continue
-                mesh_path = path.parent / "meshes" / Path(mesh.attrib["filename"]).name
+                mesh_path = meshes / Path(mesh.attrib["filename"]).name
                 color = "#c5d5df" if name != "base_link" else "#617485"
+                if aubo:
+                    mesh_path = meshes / Path(*Path(mesh.attrib["filename"]).parts[-2:])
+                    rgba = coordinates(visual.find("material/color"), "rgba", (0.72, 0.78, 0.82, 1))
+                    color = QColor.fromRgbF(*rgba).name()
                 shapes.append((mesh_surface(mesh_path), origin(visual.find("origin")), color))
             joint = joints.get(name)
             node = joint.find("axis") if joint is not None else None
@@ -221,12 +228,16 @@ def request_model(root, model):
 
 
 class RobotScene(QWidget):
+    view_changed = pyqtSignal()
+
     def __init__(self, models, station=False):
         super().__init__()
         self.models = models
         self.station = station
         self.parts, self.positions = {}, {}
+        self.step_frame = "Base"
         self.model = ""
+        self.live_tcp = None
         self.mode = ""
         self.layers = {"Robot", "Workcell", "Axes", "Target"}
         self.drag_origin = None
@@ -275,10 +286,12 @@ class RobotScene(QWidget):
         self.request_frame()
 
     def reset(self):
-        self.azimuth, self.elevation = (-128., 19.) if self.station else (-114., 16.)
+        self.azimuth, self.elevation = ((-128., 19.) if self.station else
+                                        (12., 20.) if self.model == "aubo_is7" else (-114., 16.))
         self.zoom = 1.
         self.pan = QPointF()
         self.update()
+        self.view_changed.emit()
 
     def view(self, name):
         self.reset()
@@ -287,6 +300,41 @@ class RobotScene(QWidget):
         elif name == "Side":
             self.azimuth, self.elevation = -90, 0
         self.update()
+        self.view_changed.emit()
+
+    def set_step_frame(self, name):
+        if name not in ("Base", "View", "Tool"):
+            raise ValueError("Unknown step frame")
+        self.step_frame = name
+        self.request_frame()
+
+    def step_rotation(self, name):
+        """Columns are the selected step axes expressed in controller Base."""
+        if name == "Base":
+            return np.eye(3)
+        if name == "Tool":
+            if self.live_tcp is None:
+                raise ValueError("TCP feedback unavailable")
+            return self.live_tcp[:3, :3].copy()
+        if name == "View":
+            # Ground-plane observer frame: X towards viewer, Y screen-right, Z Base-up.
+            # Elevation changes the camera projection, not the physical vertical axis.
+            return Rotation.from_euler("z", self.azimuth, degrees=True).as_matrix()
+        raise ValueError("Unknown step frame")
+
+    def set_tcp_pose(self, values):
+        """Controller Base -> active TCP. AUBO reports XYZ metres and RPY radians."""
+        frame = None
+        if values is not None:
+            v = np.asarray(values, dtype=float)
+            if v.shape == (6,) and np.all(np.isfinite(v)):
+                frame = pose(v[:3], Rotation.from_euler("xyz", v[3:]).as_matrix())
+        changed = ((frame is None) != (self.live_tcp is None) or
+                   frame is not None and (self.live_tcp is None or
+                   not np.allclose(frame, self.live_tcp, atol=1e-6, rtol=0)))
+        self.live_tcp = frame
+        if changed:
+            self.request_frame()
 
     def set_state(self, device, positions, mode, line_pos=0.):
         model = device.model if device else ""
@@ -302,14 +350,17 @@ class RobotScene(QWidget):
                 self.moving = True
                 self.motion_timer.start()
         if self.model != model:
+            self.live_tcp = None
             self.motion_timer.stop()
             self.moving = False
             self.model, self.error, self.parts = model, "", {}
+            if model == "aubo_is7" and not self.station:
+                self.reset()
             self.robot_cache.clear()
             self.visuals = []
             if self.vtk_scene is not None:
                 self.vtk_scene.set_robot(model, [])
-            self.pending = request_model(self.models, model) if model in ("flexiv_rizon4", "dobot_pulsa7") else None
+            self.pending = request_model(self.models, model) if model in ("flexiv_rizon4", "dobot_pulsa7", "aubo_is7") else None
             if self.pending is not None:
                 self.loader_timer.start()
                 self.poll_model()
@@ -352,6 +403,7 @@ class RobotScene(QWidget):
         else:
             self.azimuth += delta.x() * .5
             self.elevation = max(-80, min(89.9, self.elevation + delta.y()*.5))
+            self.view_changed.emit()
         self.request_frame()
 
     def mouseReleaseEvent(self, _event):
@@ -383,7 +435,7 @@ class RobotScene(QWidget):
         forward = np.array([cos(a)*cos(b), sin(a)*cos(b), sin(b)])
         right = np.array([-sin(a), cos(a), 0])
         up = np.cross(forward, right)
-        center = np.array([.63 if self.station else 0., 0, .66])
+        center = np.array([.63 if self.station else 0., 0, .48 if self.model == "aubo_is7" and not self.station else .66])
         scale = min(self.width() / (2.9 if self.station else 1.55), self.height() / 1.75) * self.zoom
         origin_ = [self.width()*.5 + self.pan.x(), self.height()*.49 + self.pan.y()]
         def project(vertices):
@@ -451,6 +503,8 @@ class RobotScene(QWidget):
             frame = np.array(frames["link7"], copy=True)
             frame[:3, 3] += frame[:3, 2] * (self._mesh_axis_extent("link7") or .081)
             return frame
+        if self.model == "aubo_is7" and "wrist3_Link" in frames:
+            return frames["wrist3_Link"]
         if "link_6" in frames:
             return frames["link_6"]
         return None
@@ -603,19 +657,39 @@ class RobotScene(QWidget):
         for index in order:
             tip = QPointF(*positions[index + 1])
             self._draw_arrow(painter, start, tip, colors[index], width)
-            if labels:
+            if labels and (self.model != "aubo_is7" or hypot(tip.x() - start.x(), tip.y() - start.y()) >= 12):
                 self._draw_axis_label(painter, tip, start, names[index], colors[index], font_size)
         painter.setPen(QPen(QColor(10, 16, 22, 220), 1.4))
         painter.setBrush(QColor("#f3f7fa"))
         painter.drawEllipse(start, 3.0, 3.0)
 
+    def _draw_frame_name(self, painter, project, frame, text):
+        points, _ = project(np.asarray([frame[:3, 3]]))
+        point = QPointF(*points[0]) + QPointF(9, 18)
+        painter.setFont(QFont("DejaVu Sans", 9, QFont.Bold))
+        painter.setPen(QPen(QColor("#091118"), 3))
+        painter.drawText(point + QPointF(1, 1), text)
+        painter.setPen(QColor("#eaf6ff"))
+        painter.drawText(point, text)
+
     def _draw_overlays(self, painter, project):
         painter.setRenderHint(QPainter.Antialiasing)
         if "Axes" in self.layers:
-            self._draw_frame_axes(painter, project, np.eye(4), .22, font_size=11)
-            flange = self._flange_frame()
-            if flange is not None:
-                self._draw_frame_axes(painter, project, flange, .10, width=2.2, font_size=9)
+            if self.model == "aubo_is7":
+                frames = self._frames()
+                base = frames.get("base_link", np.eye(4))
+                # Draw controller Base at the robot's actual mounting origin.
+                self._draw_frame_axes(painter, project, base, .17, font_size=11)
+                frame = self._flange_frame(frames) if self.mode == "offline_target" else self.live_tcp
+                if frame is not None:
+                    self._draw_frame_axes(painter, project, frame, .14, width=2.2, font_size=9)
+            else:
+                self._draw_frame_axes(painter, project, np.eye(4), .22, font_size=11)
+                self._draw_frame_name(painter, project, np.eye(4), "Base")
+                frame = self._flange_frame()
+                if frame is not None:
+                    self._draw_frame_axes(painter, project, frame, .10, width=2.2, font_size=9)
+                    self._draw_frame_name(painter, project, frame, "Flange")
         if self.station and "Target" in self.layers:
             pos, _ = project(np.array([(.88, (self.line_pos % 1.65)-.55, .50)]))
             center = QPointF(*pos[0])
@@ -633,6 +707,10 @@ class RobotScene(QWidget):
             surface = any(mesh[0][1] for part in self.parts.values() for mesh in part.meshes)
             asset_label = "Mesh surface" if surface else "Convex preview"
         status = f"{asset_label} · Live joint feedback" if self.positions else f"{asset_label} · No joint feedback"
+        if self.model == "aubo_is7" and self.mode != "offline_target":
+            status = "P0 CAD · " + ("Live joint feedback" if self.live_tcp is not None else "TCP feedback unavailable")
+        if self.mode == "offline_target":
+            status = f"{asset_label} · Offline target"
         if self.pending is not None:
             status = "Loading model geometry"
         elif not self.parts:

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 
 from .registry import MODELS, SLOTS, command, identity, slot, validate
+from .gnome_runner import GnomeTerminalProcess
 from .tmux_runner import TmuxProcess
 
 
@@ -20,7 +21,7 @@ FEEDBACK_TIMEOUT = 2.5
 class Runtime:
     state: str = "Stopped"
     detail: str = "Driver not running"
-    process: subprocess.Popen | TmuxProcess | None = None
+    process: subprocess.Popen | TmuxProcess | GnomeTerminalProcess | None = None
     active: dict | None = None
     started: float = 0.
     deadline: float = 0.
@@ -167,7 +168,7 @@ class Supervisor:
         state.deadline, state.signal_stage = self.clock() + 5., 0
         # Tmux panes restart after SIGINT/SIGQUIT, matching the old launcher.
         # A managed stop uses SIGTERM so the restart loop exits.
-        self.send(state, signal.SIGTERM if isinstance(state.process, TmuxProcess) else signal.SIGINT)
+        self.send(state, signal.SIGTERM if isinstance(state.process, (TmuxProcess, GnomeTerminalProcess)) else signal.SIGINT)
 
     def monitor(self, role, external, feedback):
         state = self.runtimes[role]

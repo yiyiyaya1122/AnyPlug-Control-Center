@@ -139,8 +139,9 @@ class Events(QWidget):
         for i in range(4):
             header.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         self.search = QLineEdit(placeholderText="Search events")
-        self.level = QComboBox()
-        self.level.addItems(["All levels", "INFO", "WARNING", "ERROR", "DEBUG"])
+        self.level = QComboBox(objectName="translatableChoices")
+        for name in ("All levels", "INFO", "WARNING", "ERROR", "DEBUG"):
+            self.level.addItem(name, name)
         self.auto = QCheckBox("Auto-scroll", checked=True)
         self.pause = QCheckBox("Freeze")
         export = QPushButton("Export CSV")
@@ -154,7 +155,7 @@ class Events(QWidget):
 
     def filtered(self):
         needle = self.search.text().lower()
-        severity = self.level.currentText()
+        severity = self.level.currentData()
         return [entry for entry in self.backend.events if (severity == "All levels" or entry[1] == severity)
                 and needle in " ".join(entry).lower()]
 
@@ -646,87 +647,19 @@ class CameraPreview(QWidget):
         painter.drawText(self.rect(), Qt.AlignCenter, "No camera frames")
 
 
-class ToolPreview(QWidget):
-    """Schematic of the selected tool state."""
-    def __init__(self):
-        super().__init__()
-        self.kind, self.value, self.rotation = "", None, None
-        self.setMinimumHeight(174)
+try:
+    from .tool_preview_3d import ToolPreview
+except ImportError:
+    class ToolPreview(QLabel):
+        """Keep the control page available if VTK is not installed."""
 
-    def update_tool(self, kind, value, rotation=None):
-        self.kind, self.value, self.rotation = kind, value, rotation
-        if self.isVisible():
-            self.update()
+        def __init__(self):
+            super().__init__("3D tool preview unavailable")
+            self.setAlignment(Qt.AlignCenter)
+            self.setMinimumHeight(220)
 
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        try:
-            self.draw_tool(painter)
-        finally:
-            painter.end()
-
-    def draw_tool(self, painter):
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#101922"))
-        painter.setPen(QColor("#9aabbb"))
-        if self.value is None or not self.kind:
-            painter.drawText(self.rect(), Qt.AlignCenter, "Tool diagram unavailable")
-            return
-
-        center = self.rect().center()
-        scale = max(.5, min(self.width()/280, self.height()/235))
-        painter.translate(center)
-        painter.scale(scale, scale)
-        painter.setPen(QPen(QColor("#334755"), 1))
-        painter.drawLine(QPointF(-96, 74), QPointF(96, 74))
-        painter.setPen(QPen(QColor("#94b6c8"), 1.4))
-        painter.setBrush(QColor("#354b5b"))
-        painter.drawRoundedRect(QRectF(-31, -71, 62, 18), 4, 4)
-        painter.setBrush(QColor("#243f50"))
-        painter.drawRoundedRect(QRectF(-64, -54, 128, 62), 8, 8)
-        painter.setBrush(QColor("#406275"))
-        painter.drawRoundedRect(QRectF(-52, -2, 104, 13), 4, 4)
-        painter.setFont(QFont("DejaVu Sans Mono", 9))
-        painter.setPen(QColor("#9aabbb"))
-        painter.drawText(QRectF(-108, -92, 216, 16), Qt.AlignCenter, self.kind.upper())
-        painter.setPen(QPen(QColor("#7fe4ee"), 1.6))
-        if self.kind == "vacuum":
-            painter.setBrush(QColor("#2a5264") if self.value else QColor("#425665"))
-            painter.drawRoundedRect(QRectF(-12, 10, 24, 25), 3, 3)
-            painter.drawRoundedRect(QRectF(-46, 34, 92, 26), 11, 11)
-        else:
-            if self.rotation is not None:
-                painter.save()
-                painter.translate(0, 8)
-                painter.rotate(-float(self.rotation))
-                painter.translate(0, -8)
-            gap = 30.0 - self.value*19
-            for sign in (-1, 1):
-                painter.save()
-                painter.scale(sign, 1)
-                painter.setBrush(QColor("#698494"))
-                jaw = QPainterPath(QPointF(gap, 11))
-                for point in ((gap+13, 11), (gap+13, 60), (gap-7, 60), (gap-7, 51), (gap, 51)):
-                    jaw.lineTo(*point)
-                jaw.closeSubpath()
-                painter.drawPath(jaw)
-                painter.restore()
-            if self.rotation is not None:
-                painter.setPen(QPen(QColor("#7fe4ee"), 1.8))
-                painter.drawLine(QPointF(0, 8), QPointF(0, 28))
-                painter.setBrush(QColor("#7fe4ee"))
-                marker = QPainterPath(QPointF(0, 34))
-                marker.lineTo(4.5, 26)
-                marker.lineTo(-4.5, 26)
-                marker.closeSubpath()
-                painter.drawPath(marker)
-                painter.restore()
-                painter.setPen(QPen(QColor("#7fe4ee"), 1.5))
-                painter.setBrush(QColor("#1b303c"))
-                painter.drawEllipse(QPointF(0, 8), 11, 11)
-        caption = "TOOL STATE" if self.rotation is None else f"{float(self.rotation):.0f}°"
-        painter.setPen(QColor("#9aabbb"))
-        painter.drawText(QRectF(-108, 80, 216, 18), Qt.AlignCenter, caption)
+        def update_tool(self, kind, value, rotation=None):
+            pass
 
 
 def ros_image(message, stream):

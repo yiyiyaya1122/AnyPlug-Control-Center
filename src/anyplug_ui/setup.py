@@ -4,6 +4,7 @@ setup(
     name="anyplug_ui",
     version="0.1.0",
     packages=find_packages(exclude=["test"]),
+    package_data={"anyplug_ui": ["assets/rgic_35_12/*.stl"]},
     data_files=[
         ("share/ament_index/resource_index/packages", ["resource/anyplug_ui"]),
         ("share/anyplug_ui", ["package.xml"]),

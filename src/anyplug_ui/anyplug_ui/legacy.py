@@ -22,6 +22,7 @@ TASK_CATALOG = "/anyplug/task_catalog"
 RGI_CMD = "/rgi_gripper_rot_driver/end_tool_dahuan_cmd"
 TERMINAL_GOALS = {4, 5, 6}
 JOINTS = tuple(f"joint{i}" for i in range(1, 8))
+AUBO = "aubo_is7"
 PULSA = "dobot_pulsa7"
 PULSA_JOINTS = tuple(f"J{i}" for i in range(1, 7))
 ARM = "arm_main"
@@ -92,6 +93,8 @@ def discover_services(services, arm_model):
     """Map one arm model onto the services that model actually exposes."""
     available = {}
     names = SERVICE_NAMES
+    if arm_model == AUBO:
+        return {}
     if arm_model == PULSA:
         for key, (path, type_) in DOBOT_SERVICES.items():
             if type_ in services.get(path, ()):
@@ -435,6 +438,10 @@ class LegacyBackend(Backend):
         for role, spec in self.site_profiles.items():
             model = models.get(role) or spec["model"]
             if role == ARM:
+                if model == AUBO:
+                    from aubo_driver.telemetry import JOINT_NAMES
+                    devices.append(Device(ARM, "arm", AUBO, "AUBO", "ARCS · telemetry", JOINT_NAMES))
+                    continue
                 devices.append(Device(ARM, "arm", PULSA, "DOBOT", "ROS 2", PULSA_JOINTS) if model == PULSA else
                                Device(ARM, "arm", "flexiv_rizon4", "Flexiv", "ROS 2", JOINTS))
             elif role == TOOL:
@@ -511,6 +518,23 @@ class LegacyBackend(Backend):
                 self.readbacks[name] = value
                 self.last_rx = value[0]
 
+        if self.arm_model() == AUBO:
+            sample = self.manager_snapshot.get("aubo")
+            if sample and self.manager_time is not None:
+                self.readbacks["joint"] = (self.manager_time, (tuple(sample["position"]), tuple(sample["velocity"]), ()))
+                self.readbacks["tcp"] = (self.manager_time, tuple(sample["tcp"]))
+                self.last_rx = self.manager_time
+                wrench = wrench_values(sample.get("tcp_force")) if sample.get("has_tcp_force_sensor") else ()
+                if wrench:
+                    history = self.force_history.setdefault(ARM, deque(maxlen=240))
+                    if not history or history[-1][0] != self.manager_time:
+                        history.append((self.manager_time, wrench))
+                else:
+                    self.force_history.pop(ARM, None)
+            else:
+                self.readbacks.pop("joint", None)
+                self.readbacks.pop("tcp", None)
+                self.force_history.pop(ARM, None)
         error = new("error")
         if error:
             self.log("ERROR", "workcell", "ROS", error[1])
@@ -600,6 +624,10 @@ class LegacyBackend(Backend):
                 self.state = "Idle"
         else:
             self.state = "Receiving" if any(status in ("Online", "Publishing") for status in self.health.values()) else "Waiting for ROS"
+        if self.arm_model() == AUBO and self.available(ARM):
+            data = self.manager_snapshot.get("aubo")
+            if data:
+                self.state = f"AUBO · {data['mode']} · {data['safety']}"
         self.changed.emit()
 
     def camera(self, role, stream):
@@ -642,6 +670,8 @@ class LegacyBackend(Backend):
         return profile.get("model") or self.site_profiles.get(ARM, {}).get("model") or "flexiv_rizon4"
 
     def arm_control_reason(self):
+        if LegacyBackend.arm_model(self) == AUBO:
+            return "Use the dedicated AUBO panel for manual commands."
         pulsa = LegacyBackend.arm_model(self) == PULSA
         if pulsa:
             mode = LegacyBackend.pulsa_mode(self)
@@ -691,6 +721,19 @@ class LegacyBackend(Backend):
         if role != ARM:
             return super().arm_readback(role)
         now = monotonic()
+        if self.arm_model() == AUBO:
+            data = self.manager_snapshot.get("aubo")
+            if not data or not self.available(role):
+                return ArmReadback(status="disconnected")
+            mode, safety = data["mode"], data["safety"]
+            status = "estop" if "EmergencyStop" in safety else (
+                "alarm" if safety != "Normal" else
+                {"PowerOff": "powered_off", "Running": "running", "Idle": "brakes_closed"}.get(mode, "unavailable"))
+            wrench = wrench_values(data.get("tcp_force")) if data.get("has_tcp_force_sensor") else ()
+            sensor = (data.get("tcp_force_sensor") or "").strip()
+            source = ("Embedded F/T sensor" if sensor == "embedded" else
+                      f"F/T sensor ({sensor})" if sensor else "TCP F/T sensor") if wrench else ""
+            return ArmReadback("read_only", status, f"{mode} · {safety}", wrench, source)
         if self.arm_model() == PULSA:
             if not self.available(role):
                 return super().arm_readback(role)
@@ -729,7 +772,7 @@ class LegacyBackend(Backend):
         return item[1] if self.task_available() and item else ()
 
     def task_ready(self):
-        return (self.controls and self.task_available() and self.task_status == "idle"
+        return (self.controls and self.task_available() and self.arm_model() != AUBO and self.task_status == "idle"
                 and not self.task_active and not self.pending and not self.stop_pending)
 
     def start_task(self, task_id):
@@ -760,7 +803,7 @@ class LegacyBackend(Backend):
         if not device or device["state"] != "Ready":
             self.control_requested = False
             return
-        if role == ARM and self.arm_model() == PULSA:
+        if role == ARM and self.arm_model() in (PULSA, AUBO):
             return
         endpoint = "joint" if role == ARM else "rgi"
         control_key = "control" if role == ARM else "tool_control"
@@ -771,6 +814,8 @@ class LegacyBackend(Backend):
         self.control_requested = self.request_manager(role, "control")
 
     def ready(self, key):
+        if self.arm_model() == AUBO:
+            return False
         if key in PULSA_DASHBOARD and self.arm_model() != PULSA:
             return False
         if key in FLEXIV_MAINTENANCE and self.arm_model() == PULSA:
@@ -860,10 +905,10 @@ class LegacyBackend(Backend):
                 node.create_subscription(message, topic, callback, qos_profile_sensor_data)
 
             def flexiv_only(value):
-                return None if self._ros_arm_model() == PULSA else value
+                return None if self._ros_arm_model() in (PULSA, AUBO) else value
 
             def flexiv_tcp(message):
-                if self._ros_arm_model() == PULSA:
+                if self._ros_arm_model() in (PULSA, AUBO):
                     return None
                 record("flexiv_wrench", wrench_values(tuple(getattr(message, "wrench_tcp", ()))))
                 return pose_values(message.pose)

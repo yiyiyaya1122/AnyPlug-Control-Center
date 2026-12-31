@@ -7,6 +7,11 @@ find_package(builtin_interfaces REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "action/aubo/AuboMove.action"
+  "msg/aubo/AuboState.msg"
+  "srv/aubo/AuboCommand.srv"
+  "srv/aubo/AuboForceHybrid.srv"
+  "srv/aubo/AuboSetSpeed.srv"
   "action/DoTask.action"
   "action/rgi/RgiCommand.action"
   "msg/DeviceStatus.msg"

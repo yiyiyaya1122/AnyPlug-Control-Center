@@ -123,7 +123,10 @@ class ManagedDevicePanel(QWidget):
         backend, device = self.backend, self.device()
         found = bool(device and backend.manager_connected())
         state = device["state"] if found else "Manager unavailable"
-        set_chip(self.state, state, TONES.get(state, ""))
+        if found and state == "Ready" and (device.get("active") or {}).get("model") == "aubo_is7":
+            set_chip(self.state, "Connected · telemetry", "cyan")
+        else:
+            set_chip(self.state, state, TONES.get(state, ""))
         running = bool(found and device["managed"])
         disconnected = bool(found and device.get("stop_requires_confirmation"))
         transitional = state in ("Starting", "Stopping", "Restarting")
@@ -132,9 +135,13 @@ class ManagedDevicePanel(QWidget):
              and bool(device["saved"])), ("stop", running and state != "Stopping"),
             ("restart", running and not transitional and not disconnected), ("log", found),
         ):
-            self.buttons[key].setEnabled(allowed and not backend.manager_busy)
+            self.buttons[key].setEnabled(allowed and not backend.manager_busy and
+                not (getattr(backend, "aubo_command_active", False) and device and
+                     device["id"] == "arm_main" and key != "log"))
         if found:
             detail = device["detail"] or ""
+            if (device.get("active") or {}).get("model") == "aubo_is7":
+                detail = detail.removeprefix("Read-only · ")
             if disconnected:
                 detail += " · Stop driver requires on-site confirmation. Configure can save the model for the next start."
             elif running and state == "Fault" and device["kind"] == "arm" and "stop_requires_confirmation" not in device:

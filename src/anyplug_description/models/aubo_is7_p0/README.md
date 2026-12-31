@@ -1,0 +1,3 @@
+AUBO iS7 P0 display model
+
+Derived from the locally installed AUBO ARCS 0.32.3 aubo_description/urdf/aubo_iS7_P0.urdf. Original kinematic transforms preserved. Display meshes for links 0–5 were converted from the P0 visual 3DS assets with Assimp, preserving their material groups. The imported Y-up millimetre positions were converted to Z-up metres. The final wrist uses the P0 collision mesh at its original flange alignment. Display colors are defined in the URDF. Mesh symlinks resolved from the official package, including the P0-specific final link. This nominal CAD model does not include the physical controller's individual calibration. Live TCP axes use controller feedback in Base with RPY Euler angles in radians.

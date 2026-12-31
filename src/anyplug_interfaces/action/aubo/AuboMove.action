@@ -1,0 +1,17 @@
+# MoveJ: target joints in rad, speed in rad/s.
+# MoveL: Base TCP XYZ in metres + RPY in rad, speed in metres/s.
+string motion_type
+string address
+builtin_interfaces/Time issued_at
+float64[6] joint_reference
+float64[6] tcp_reference
+float64[6] target
+float64 speed
+---
+bool success
+bool dispatched
+string message
+---
+string phase
+float64[6] position
+float64[6] tcp

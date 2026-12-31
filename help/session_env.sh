@@ -38,6 +38,17 @@ fi
 if [[ -n "${ANYPLUG_ROS_DOMAIN_ID:-}" ]]; then
     export ROS_DOMAIN_ID="$ANYPLUG_ROS_DOMAIN_ID"
 fi
+if [[ -z ${DISPLAY:-} ]]; then
+    for _anyplug_socket in /tmp/.X11-unix/X*; do
+        if [[ -S $_anyplug_socket ]]; then
+            export DISPLAY=":${_anyplug_socket##*X}"
+            break
+        fi
+    done
+fi
 export DISPLAY="${DISPLAY:-:0}"
-unset _anyplug_help_dir _anyplug_workspace _anyplug_ros_setup _anyplug_setup _anyplug_overlay
+if [[ -z ${XAUTHORITY:-} && -r ${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gdm/Xauthority ]]; then
+    export XAUTHORITY="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/gdm/Xauthority"
+fi
+unset _anyplug_help_dir _anyplug_workspace _anyplug_ros_setup _anyplug_setup _anyplug_overlay _anyplug_socket
 command -v ros2 >/dev/null

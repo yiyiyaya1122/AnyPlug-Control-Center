@@ -8,6 +8,7 @@ from .widgets import column, label, row, set_chip
 
 
 MODE_DISPLAY = {
+    "read_only": ("Telemetry", "cyan"),
     "cartesian_tracking": ("Cartesian tracking", "cyan"),
     "joint_tracking": ("Joint tracking", "blue"),
     "free_drive": ("Free drive", "warn"),
@@ -18,6 +19,7 @@ MODE_DISPLAY = {
     "joint_jog": ("Joint jog", "good"),
 }
 STATUS_DISPLAY = {
+    "brakes_closed": ("Powered · brakes on", "warn"),
     "enabled": ("Enabled", "good"),
     "enabled_idle": ("Enabled · idle", "good"),
     "running": ("Running", "cyan"),
@@ -90,7 +92,8 @@ class RobotStatePanel(QWidget):
                           label("Speed ratio", "caption"), speed)
         flange = self.copy_field("flange", "flange pose")
         self.flange_reference = label("Frame and coordinates unavailable", "caption", wrap=True)
-        flange_card = card(row(label("Flange Pose", "section"), None, self.copy_buttons["flange"]),
+        self.pose_title = label("Flange Pose", "section")
+        flange_card = card(row(self.pose_title, None, self.copy_buttons["flange"]),
                            self.flange_reference, flange)
 
         wrench = self.copy_field("wrench", "TCP wrench")
@@ -182,6 +185,15 @@ class RobotStatePanel(QWidget):
             if rotation:
                 reference += f" · {rotation.lower()}"
             pose = csv_numbers(values, 4, trim=False)
+        aubo = getattr(self.backend, "arm_model", lambda: "")() == "aubo_is7"
+        self.pose_title.setText("TCP Pose" if aubo else "Flange Pose")
+        if aubo:
+            data = self.backend.manager_snapshot.get("aubo") if positions else None
+            pose = ""
+            reference = "Base · x,y,z (mm) · rx,ry,rz (rad)"
+            if data:
+                tcp = data["tcp"]
+                pose = csv_numbers([v*1000 for v in tcp[:3]] + list(tcp[3:]), 4)
         self.flange_reference.setText(reference)
         self.set_readback("flange", pose)
         self.set_readback("rad", csv_numbers(positions or (), 4, trim=False))

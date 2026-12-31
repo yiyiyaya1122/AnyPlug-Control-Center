@@ -347,3 +347,18 @@ def test_robot_configure_lists_pulsa_and_dialog_text_is_light_on_dark(app):
     dialog.close()
     dialog.deleteLater()
     app.processEvents()
+
+
+def test_aubo_motion_does_not_disable_navigation(system):
+    from types import SimpleNamespace
+    window, backend = system
+    editor = window.pages["Robot"].aubo_editor
+    editor.command = SimpleNamespace(req=SimpleNamespace(action="MoveL"))
+    window.refresh()
+    assert window.stack.isEnabled()
+    assert window.nav.isEnabled()
+    assert window.stop.isEnabled()
+    window.navigate("Diagnostics")
+    assert window.stack.currentWidget() is window.pages["Diagnostics"]
+    editor.command = None
+    window.refresh()
